@@ -13,6 +13,25 @@ pub const PAIRING_VALIDITY: Duration = Duration::from_secs(10 * 60);
 pub const MAX_SYNC_RECORDS: usize = 500;
 const DEVICE_LINK_PREFIX: &str = "msnnext://device/";
 
+/// Chiave a 32 byte dentro i messaggi fra dispositivi: sul filo è identica a
+/// un `[u8; 32]`, ma non finisce mai in un log o in un messaggio d'errore
+/// tramite `{:?}`.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct Secret(pub [u8; 32]);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(…)")
+    }
+}
+
+impl From<[u8; 32]> for Secret {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DeviceDescriptor {
     pub peer_id: String,
@@ -24,7 +43,7 @@ pub struct DeviceDescriptor {
 pub struct PairingLink {
     pub version: u8,
     pub inviter: DeviceDescriptor,
-    pub secret: [u8; 32],
+    pub secret: Secret,
     pub expires_at_ms: u64,
 }
 
@@ -75,7 +94,7 @@ pub struct RevokedDevice {
 /// Nuova chiave di account e dispositivi esclusi.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AccountRotation {
-    pub account_key: [u8; 32],
+    pub account_key: Secret,
     pub revoked: Vec<RevokedDevice>,
     /// Nome del dispositivo che ha fatto la revoca, da mostrare all'utente.
     pub from_name: String,
@@ -84,7 +103,7 @@ pub struct AccountRotation {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum DeviceResponse {
     Paired {
-        account_key: [u8; 32],
+        account_key: Secret,
         devices: Vec<DeviceDescriptor>,
         records: Vec<SyncRecord>,
         latest_seq: u64,
@@ -119,7 +138,7 @@ pub fn create_pairing_link(
     let link = PairingLink {
         version: 1,
         inviter,
-        secret,
+        secret: secret.into(),
         expires_at_ms: now_ms + PAIRING_VALIDITY.as_millis() as u64,
     };
     let encoded = cbor4ii::serde::to_vec(Vec::new(), &link)?;

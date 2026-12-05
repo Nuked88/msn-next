@@ -1070,6 +1070,7 @@ async fn run_node(
     let mut fallback_planner = FallbackPlanner::new(args.relays.clone());
     let mut pending_dht = HashMap::<kad::QueryId, PeerId>::new();
     let requested_relay_reservations = HashMap::<PeerId, ListenerId>::new();
+    reencode_saved_emoticons(&args.emotes);
     let triggers = load_triggers(&args.emotes)?;
     let nudge_limits = HashMap::<PeerId, NudgeRateLimit>::new();
     let incoming_nudge_limits = HashMap::<PeerId, NudgeRateLimit>::new();
@@ -2588,9 +2589,9 @@ impl Node {
                             Ok((link, pairing)) => {
                                 *device_link_requested = false;
                                 pending_pairings.insert(
-                                    devices::key_id(&pairing.secret),
+                                    devices::key_id(&pairing.secret.0),
                                     PendingPairing {
-                                        secret: pairing.secret,
+                                        secret: pairing.secret.0,
                                         expires_at_ms: pairing.expires_at_ms,
                                     },
                                 );
@@ -2769,7 +2770,24 @@ impl Node {
                     ..
                 },
             )) => {
-                pending_inbound_offers.retain(|_, pending| pending.request_id != request_id);
+                // Un'offerta di file scaduta o caduta con la connessione: la UI
+                // deve chiudere la scheda, altrimenti accettarla non fa nulla.
+                let closed = pending_inbound_offers
+                    .iter()
+                    .filter(|(_, pending)| pending.request_id == request_id)
+                    .map(|(offer_id, _)| *offer_id)
+                    .collect::<Vec<_>>();
+                for offer_id in closed {
+                    if let Some(pending) = pending_inbound_offers.remove(&offer_id) {
+                        if let Some(attachment_id) = offered_attachment_id(&pending.event) {
+                            let _ = events.send(ClientEvent::IncomingAttachmentCancelled {
+                                peer_id: pending.peer.to_string(),
+                                attachment_id: hex_asset_id(&attachment_id),
+                                offer_id: Some(offer_id),
+                            });
+                        }
+                    }
+                }
                 log::warn!("messaggio cifrato non ricevibile da {peer}: {error}");
             }
             SwarmEvent::Behaviour(BehaviourEvent::SecureChat(
@@ -3082,7 +3100,6 @@ impl Node {
                     } else {
                         dialing.remove(&peer_id);
                         log::warn!("connessione fallita: {error}");
-                        log::warn!("connessione fallita: {error}");
                         if pending_pair_targets.contains_key(&peer_id) {
                             let _ = events.send(ClientEvent::Error {
                                     message: "l'altro dispositivo non è raggiungibile; verifica che sia online e che il codice non sia scaduto".into(),
@@ -3191,13 +3208,13 @@ impl Node {
                 device: descriptor,
                 records: Vec::new(),
             };
-            let sealed = devices::seal(&pairing.secret, &request)?;
+            let sealed = devices::seal(&pairing.secret.0, &request)?;
             let request_id = swarm.behaviour_mut().devices.send_request(&peer_id, sealed);
             pending_device_requests.insert(
                 request_id,
                 PendingDeviceRequest::Pair {
                     peer: peer_id,
-                    key: pairing.secret,
+                    key: pairing.secret.0,
                 },
             );
         } else if known_devices.contains_key(&peer_id) && !device_request_pending {
@@ -3227,7 +3244,6 @@ impl Node {
             known_contacts.insert(peer_id);
         }
         if (known_contacts.contains(&peer_id) || is_manual) && peers.insert(peer_id) {
-            log::info!("connesso: {peer_id}");
             log::info!("connesso: {peer_id}");
             // La UI conosce il contatto, non il suo singolo dispositivo.
             let contact = contact_devices.canonical(peer_id);
@@ -3400,14 +3416,27 @@ impl Node {
                         if let ChatEvent::Presence(presence) = &request.event {
                             // Tetto alle richieste in attesa: uno spam di
                             // peer nuovi non riempie memoria e UI.
-                            let accepting = !ignored_contacts.contains(&peer)
-                                && (pending_contact_requests.contains_key(&peer)
-                                    || pending_contact_requests.len()
-                                        < MAX_PENDING_CONTACT_REQUESTS);
-                            if !accepting && !ignored_contacts.contains(&peer) {
-                                log::warn!(
-                                    "richiesta di contatto da {peer} ignorata: troppe in attesa"
-                                );
+                            // Coda piena: esce una richiesta già in attesa
+                            // invece di rifiutare le nuove. Prima bastavano
+                            // 20 peer finti per nascondere quelle vere finché
+                            // l'utente non le respingeva; chi è uscito rientra
+                            // alla sua prossima presence.
+                            let accepting = !ignored_contacts.contains(&peer);
+                            if accepting
+                                && !pending_contact_requests.contains_key(&peer)
+                                && pending_contact_requests.len() >= MAX_PENDING_CONTACT_REQUESTS
+                            {
+                                if let Some(evicted) =
+                                    pending_contact_requests.keys().next().copied()
+                                {
+                                    pending_contact_requests.remove(&evicted);
+                                    pending_accounts.remove(&evicted);
+                                    peer_names.remove(&evicted);
+                                    let _ = events.send(ClientEvent::ContactRemoved {
+                                        peer_id: evicted.to_string(),
+                                        reason: "withdrawn".into(),
+                                    });
+                                }
                             }
                             if accepting {
                                 if let Some(account) = &source_account {
@@ -4296,7 +4325,7 @@ impl Node {
                             {
                                 DeviceResponse::RotationRequired {
                                     rotation: AccountRotation {
-                                        account_key: *account_key,
+                                        account_key: (*account_key).into(),
                                         revoked: revoked_list(history)?,
                                         from_name: display_name.clone(),
                                     },
@@ -4383,7 +4412,7 @@ impl Node {
                             let outgoing =
                                 history.sync_records_since(0, devices::MAX_SYNC_RECORDS)?;
                             let payload = DeviceResponse::Paired {
-                                account_key: *account_key,
+                                account_key: (*account_key).into(),
                                 devices: linked,
                                 records: outgoing,
                                 latest_seq: history.latest_sync_seq()?,
@@ -4714,11 +4743,11 @@ impl Node {
                         accepted_through,
                     }) if pairing => {
                         if let Some(store) = &args.account_key_store {
-                            store(linked_key).map_err(|error| {
+                            store(linked_key.0).map_err(|error| {
                                 format!("account collegato ma non salvabile: {error}")
                             })?;
                         }
-                        *account_key = linked_key;
+                        *account_key = linked_key.0;
                         history.readmit_device(&peer.to_string())?;
                         revoked_devices.remove(&peer);
                         // Adottato l'account del dispositivo che ci ha
@@ -4985,9 +5014,9 @@ impl Node {
                         Ok((link, pairing)) => {
                             *device_link_requested = false;
                             pending_pairings.insert(
-                                devices::key_id(&pairing.secret),
+                                devices::key_id(&pairing.secret.0),
                                 PendingPairing {
-                                    secret: pairing.secret,
+                                    secret: pairing.secret.0,
                                     expires_at_ms: pairing.expires_at_ms,
                                 },
                             );
@@ -5054,12 +5083,15 @@ impl Node {
                                 device: descriptor,
                                 records: Vec::new(),
                             };
-                            let sealed = devices::seal(&secret, &request)?;
+                            let sealed = devices::seal(&secret.0, &request)?;
                             let request_id =
                                 swarm.behaviour_mut().devices.send_request(&peer, sealed);
                             pending_device_requests.insert(
                                 request_id,
-                                PendingDeviceRequest::Pair { peer, key: secret },
+                                PendingDeviceRequest::Pair {
+                                    peer,
+                                    key: secret.0,
+                                },
                             );
                         } else {
                             connect_contact(
@@ -6612,7 +6644,7 @@ impl Node {
         self.exclude_devices(&revoked)?;
         self.adopt_account_key(generate_secret())?;
         let rotation = AccountRotation {
-            account_key: self.account_key,
+            account_key: self.account_key.into(),
             revoked: revoked_list(&self.history)?,
             from_name: self.display_name.clone(),
         };
@@ -6668,7 +6700,7 @@ impl Node {
             .filter(|(peer, _)| *peer != self.local_peer_id)
             .collect::<Vec<_>>();
         self.exclude_devices(&revoked)?;
-        self.adopt_account_key(rotation.account_key)?;
+        self.adopt_account_key(rotation.account_key.0)?;
         // Altre richieste della stessa rotazione (arrivate a ogni sync) non
         // servono più.
         self.pending_rotations
@@ -6693,7 +6725,7 @@ impl Node {
 
     /// Mette in attesa una rotazione arrivata da `from` e chiede all'utente.
     fn queue_account_rotation(&mut self, from: PeerId, rotation: AccountRotation) {
-        if rotation.account_key == self.account_key
+        if rotation.account_key.0 == self.account_key
             || self
                 .pending_rotations
                 .values()
@@ -7107,7 +7139,6 @@ enum LoopFlow {
 /// Un errore durante la gestione di un evento non deve spegnere il nodo:
 /// viene mostrato all'utente e il loop prosegue con l'evento successivo.
 fn report_loop_error(events: &mpsc::UnboundedSender<ClientEvent>, error: &dyn Error) {
-    log::warn!("errore gestito nel loop: {error}");
     log::warn!("errore gestito nel loop: {error}");
     let _ = events.send(ClientEvent::Error {
         message: error.to_string(),
@@ -7552,7 +7583,6 @@ fn apply_presence_source(
                 .history
                 .merge_contact(&duplicate.to_string(), &keep.to_string(), now_ms())?;
         log::info!("contatti uniti: {duplicate} -> {keep} ({moved} messaggi)");
-        log::info!("contatti uniti: {duplicate} -> {keep} ({moved} messaggi)");
         context.peer_names.remove(&duplicate);
         let _ = context.events.send(ClientEvent::ContactRemoved {
             peer_id: duplicate.to_string(),
@@ -7570,7 +7600,6 @@ fn apply_presence_source(
     // contatto, nessun duplicato in rubrica. Vale esattamente i permessi del
     // contatto a cui appartiene.
     if context.known_contacts.insert(peer) {
-        log::info!("dispositivo di {contact} riconosciuto: {peer}");
         log::info!("dispositivo di {contact} riconosciuto: {peer}");
     }
     if context.pending_contact_requests.remove(&peer).is_some() {
@@ -8060,7 +8089,37 @@ fn contact_addresses(
         })
         .collect::<Vec<_>>();
     addresses.dedup();
+    // Chi riceve il link o la scheda non deve leggerci la rete di casa: gli
+    // indirizzi privati restano solo se non c'è altro (rete locale isolata).
+    // Sulla stessa LAN ci si trova comunque con mDNS.
+    if addresses.iter().any(|address| !is_private_address(address)) {
+        addresses.retain(|address| !is_private_address(address));
+    }
     addresses
+}
+
+/// Indirizzo IP diretto su rete privata, loopback o link-local. Un percorso
+/// via relay non lo è, anche se il relay ha un indirizzo privato.
+fn is_private_address(address: &Multiaddr) -> bool {
+    use libp2p::multiaddr::Protocol;
+    if address
+        .iter()
+        .any(|protocol| matches!(protocol, Protocol::P2pCircuit))
+    {
+        return false;
+    }
+    match address.iter().next() {
+        Some(Protocol::Ip4(ip)) => {
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+        }
+        Some(Protocol::Ip6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+        }
+        _ => false,
+    }
 }
 
 /// Fissa la chiave ML-DSA di una scheda d'invito verificata e salva il
@@ -8169,7 +8228,6 @@ fn execute_recovery(
                 }
             }
             Recovery::ViaRelay(address) => {
-                log::info!("provo il relay: {address}");
                 log::info!("provo il relay: {address}");
                 match swarm.dial(address) {
                     Ok(()) => return,
@@ -10257,6 +10315,76 @@ fn load_emoticon_offer(store: &Path, trigger: &Trigger) -> Result<EmoticonOffer,
     })
 }
 
+/// Segna che la raccolta è già stata ripassata da `reencode_saved_emoticons`.
+const EMOTICONS_REENCODED_MARKER: &str = ".reencoded-v1";
+
+/// Le emoticon salvate dalle versioni precedenti possono essere i byte
+/// originali di chi le ha inviate (prima della 0.8.14) o di un file locale con
+/// i suoi metadati (prima della 0.8.16). Una volta sola si ricodificano tutte:
+/// cambia l'id (hash dei byte nuovi) e quello vecchio resta come alias.
+fn reencode_saved_emoticons(store: &Path) {
+    if !store.is_dir() || store.join(EMOTICONS_REENCODED_MARKER).exists() {
+        return;
+    }
+    let files = fs::read_dir(store)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    for path in files {
+        let (Some(stem), Some(old_extension)) = (
+            path.file_stem().and_then(|stem| stem.to_str()),
+            path.extension().and_then(|ext| ext.to_str()),
+        ) else {
+            continue;
+        };
+        if !["png", "jpg", "gif", "webp"].contains(&old_extension) || parse_asset_id(stem).is_err()
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else { continue };
+        let Some(mime) = detect_mime(&bytes) else {
+            continue;
+        };
+        let animated =
+            mime == Mime::Gif || mime == Mime::Webp && bytes.windows(4).any(|part| part == b"ANIM");
+        let Ok(reencoded) =
+            images::reencode_emoticon(&bytes, mime, animated, MAX_EMOTICON_SIDE as u32)
+        else {
+            log::warn!("emoticon salvata non ricodificabile: {stem}");
+            continue;
+        };
+        if reencoded.bytes == bytes || reencoded.bytes.len() > MAX_EMOTICON_BYTES {
+            continue;
+        }
+        let new = hex_asset_id(blake3::hash(&reencoded.bytes).as_bytes());
+        let written = fs::write(
+            store.join(format!("{new}.{}", extension(reencoded.mime))),
+            &reencoded.bytes,
+        );
+        if written.is_err() {
+            continue;
+        }
+        for sidecar in ["trigger", "name"] {
+            let _ = fs::rename(
+                store.join(format!("{stem}.{sidecar}")),
+                store.join(format!("{new}.{sidecar}")),
+            );
+        }
+        // L'alias resta l'id con cui l'emoticon è arrivata, se c'era;
+        // altrimenti quello che aveva finora.
+        let old_origin = store.join(format!("{stem}.origin"));
+        if fs::rename(&old_origin, store.join(format!("{new}.origin"))).is_err() {
+            let _ = fs::write(store.join(format!("{new}.origin")), stem);
+        }
+        let _ = fs::remove_file(&path);
+    }
+    let _ = fs::write(store.join(EMOTICONS_REENCODED_MARKER), b"");
+}
+
 fn load_triggers(store: &Path) -> Result<Vec<Trigger>, Box<dyn Error>> {
     let mut triggers = default_triggers();
     if !store.exists() {
@@ -10273,20 +10401,26 @@ fn load_triggers(store: &Path) -> Result<Vec<Trigger>, Box<dyn Error>> {
         let Ok(hash) = blake3::Hash::from_hex(stem) else {
             continue;
         };
+        // Un file illeggibile o un trigger non valido (scritto a mano, o da
+        // una versione con regole diverse) si salta: prima bastava uno solo
+        // per impedire l'avvio del nodo.
+        let Ok(text) = fs::read_to_string(&path) else {
+            log::warn!("trigger illeggibile ignorato: {stem}");
+            continue;
+        };
         let trigger = Trigger {
-            text: fs::read_to_string(path)?.trim().to_owned(),
+            text: text.trim().to_owned(),
             asset_id: *hash.as_bytes(),
             case_sensitive: true,
         };
-        if !triggers
-            .iter()
-            .any(|existing| existing.text == trigger.text)
-        {
-            triggers.push(trigger);
+        let mut candidates = triggers.clone();
+        candidates.push(trigger);
+        if validate_triggers(&candidates).is_ok() {
+            triggers = candidates;
+        } else {
+            log::warn!("trigger non valido ignorato: {stem}");
         }
     }
-    validate_triggers(&triggers)
-        .map_err(|error| format!("archivio trigger non valido: {error:?}"))?;
     Ok(triggers)
 }
 
@@ -12731,6 +12865,61 @@ mod tests {
         }
         assert_eq!(recent.seen.len(), RecentEvents::CAPACITY);
         assert!(!recent.contains(peer, &nudge));
+    }
+
+    /// Audit B5: link e schede non portano gli indirizzi della rete locale
+    /// quando c'è un percorso pubblico o via relay.
+    #[test]
+    fn private_addresses_are_recognised() {
+        let private = |address: &str| is_private_address(&address.parse().unwrap());
+        assert!(private("/ip4/192.168.1.20/udp/4001/quic-v1"));
+        assert!(private("/ip4/10.0.0.5/tcp/4001"));
+        assert!(private("/ip4/127.0.0.1/tcp/4001"));
+        assert!(private("/ip6/fe80::1/tcp/4001"));
+        assert!(private("/ip6/fd12:3456::1/tcp/4001"));
+        assert!(!private("/ip4/203.0.113.7/udp/4001/quic-v1"));
+        assert!(!private("/dns4/relay.example.org/tcp/4001"));
+        assert!(!private(&format!(
+            "/ip4/10.0.0.5/tcp/4001/p2p/{}/p2p-circuit",
+            test_peer()
+        )));
+    }
+
+    /// Audit B3 e B7: le emoticon salvate dalle versioni precedenti si
+    /// ricodificano una volta, e un trigger rovinato non blocca più l'avvio.
+    #[test]
+    fn old_saved_emoticons_are_reencoded_and_bad_triggers_skipped() {
+        let store = test_root("old-emoticons");
+        fs::create_dir_all(&store).unwrap();
+        let mut raw = test_png(8, 8, [10, 20, 30, 255]);
+        raw.extend_from_slice(b"metadati del mittente");
+        let old = hex_asset_id(blake3::hash(&raw).as_bytes());
+        fs::write(store.join(format!("{old}.png")), &raw).unwrap();
+        fs::write(store.join(format!("{old}.trigger")), ":vecchia:").unwrap();
+        fs::write(store.join(format!("{old}.name")), "vecchia").unwrap();
+        let broken = hex_asset_id(&[9; 32]);
+        fs::write(store.join(format!("{broken}.trigger")), "con spazi dentro").unwrap();
+
+        reencode_saved_emoticons(&store);
+        let triggers = load_triggers(&store).unwrap();
+        let saved = triggers
+            .iter()
+            .find(|trigger| trigger.text == ":vecchia:")
+            .unwrap();
+        assert_ne!(hex_asset_id(&saved.asset_id), old);
+        assert!(!triggers.iter().any(|trigger| trigger.text.contains(' ')));
+        let offer = load_emoticon_offer(&store, saved).unwrap();
+        assert!(!offer.bytes.windows(8).any(|part| part == b"metadati"));
+        assert!(!store.join(format!("{old}.png")).exists());
+        assert_eq!(
+            fs::read_to_string(store.join(format!("{}.origin", hex_asset_id(&saved.asset_id))))
+                .unwrap(),
+            old
+        );
+        // Seconda passata: nulla cambia.
+        reencode_saved_emoticons(&store);
+        assert_eq!(load_triggers(&store).unwrap().len(), triggers.len());
+        fs::remove_dir_all(store).ok();
     }
 
     /// Un'emoticon creata da un file locale parte ricodificata: niente dati

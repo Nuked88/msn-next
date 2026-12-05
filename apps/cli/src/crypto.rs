@@ -63,10 +63,10 @@ impl AccountIdentity {
         let mut classic_seed = blake3::derive_key("msnnext account identity v1", account_key);
         let classic =
             ed25519::Keypair::from(ed25519::SecretKey::try_from_bytes(&mut classic_seed)?);
-        let ml_dsa = MlDsaIdentity::from_seed(&blake3::derive_key(
-            "msnnext account ml-dsa v1",
-            account_key,
-        ))?;
+        classic_seed.zeroize();
+        let ml_dsa_seed =
+            Zeroizing::new(blake3::derive_key("msnnext account ml-dsa v1", account_key));
+        let ml_dsa = MlDsaIdentity::from_seed(&ml_dsa_seed)?;
         Ok(Self { classic, ml_dsa })
     }
 
@@ -316,7 +316,7 @@ impl RatchetSession {
         } else {
             (remote_peer, local_peer)
         };
-        let mut material = Vec::with_capacity(32 + 2 * 64);
+        let mut material = Zeroizing::new(Vec::with_capacity(32 + 2 * 64));
         material.extend_from_slice(&root.0);
         material.extend_from_slice(&initiator.to_bytes());
         material.extend_from_slice(&responder.to_bytes());
@@ -409,13 +409,13 @@ impl RatchetSession {
             .number
             .saturating_sub(MAX_SKIPPED_MESSAGE_KEYS)
             .max(self.receive_number + 1);
-        let mut next_chain = self.receive_chain;
+        let mut next_chain = Zeroizing::new(self.receive_chain);
         let mut skipped = Vec::new();
         for number in self.receive_number + 1..message.number {
             if number >= first_kept {
                 skipped.push((number, ratchet_message_key(&next_chain, number)));
             }
-            next_chain = advance_chain(&next_chain);
+            *next_chain = advance_chain(&next_chain);
         }
         let message_key = Zeroizing::new(ratchet_message_key(&next_chain, message.number));
         let plaintext = match decrypt_ratchet_message(message, associated_data, &message_key) {
@@ -427,9 +427,9 @@ impl RatchetSession {
                 return Err(error);
             }
         };
-        next_chain = advance_chain(&next_chain);
+        *next_chain = advance_chain(&next_chain);
 
-        self.receive_chain = next_chain;
+        self.receive_chain = *next_chain;
         self.receive_number = message.number;
         self.skipped_message_keys.extend(skipped);
         let excess = self
@@ -729,12 +729,12 @@ fn ensure_version(version: u16) -> Result<(), HybridError> {
 fn agree_x25519(
     private_key: EphemeralPrivateKey,
     peer_public_key: &[u8; 32],
-) -> Result<Vec<u8>, HybridError> {
+) -> Result<Zeroizing<Vec<u8>>, HybridError> {
     agreement::agree_ephemeral(
         private_key,
         UnparsedPublicKey::new(&X25519, peer_public_key),
         HybridError::CryptoOperation,
-        |secret| Ok(secret.to_vec()),
+        |secret| Ok(Zeroizing::new(secret.to_vec())),
     )
 }
 
@@ -748,7 +748,7 @@ fn derive_session_key(
 ) -> SessionKey {
     let initiator_peer = initiator_peer.to_bytes();
     let responder_peer = responder_peer.to_bytes();
-    let mut material = Vec::with_capacity(
+    let mut material = Zeroizing::new(Vec::with_capacity(
         ml_kem_secret.len()
             + x25519_secret.len()
             + client_hello.ml_kem_public_key.len()
@@ -756,7 +756,7 @@ fn derive_session_key(
             + initiator_peer.len()
             + responder_peer.len()
             + 68,
-    );
+    ));
     material.extend_from_slice(ml_kem_secret);
     material.extend_from_slice(x25519_secret);
     material.extend_from_slice(&initiator_peer);
