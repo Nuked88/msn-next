@@ -989,7 +989,7 @@ async fn run_node(
     // Firma la prova con cui i contatti riconoscono i nostri dispositivi senza
     // doverli approvare di nuovo.
     let account_identity = AccountIdentity::from_account_key(&account_key)?;
-    let account_proof = account_identity.proof(local_peer_id).ok();
+    let account_proof = own_account_proof(&account_identity, &history, local_peer_id);
     let mut swarm = build_swarm(identity, args.relay_server)?;
 
     swarm.listen_on(args.listen.clone())?;
@@ -4726,7 +4726,8 @@ impl Node {
                         // sua identità, così i suoi contatti ci
                         // riconoscono senza approvarci di nuovo.
                         *account_identity = AccountIdentity::from_account_key(account_key)?;
-                        *account_proof = account_identity.proof(local_peer_id).ok();
+                        *account_proof =
+                            own_account_proof(account_identity, history, local_peer_id);
                         pending_pair_targets.remove(&peer);
                         if history
                             .contacts()?
@@ -6753,7 +6754,8 @@ impl Node {
             .retire_account_key(&devices::key_id(&self.account_key), &self.account_key)?;
         self.account_key = account_key;
         self.account_identity = AccountIdentity::from_account_key(&self.account_key)?;
-        self.account_proof = self.account_identity.proof(self.local_peer_id).ok();
+        self.account_proof =
+            own_account_proof(&self.account_identity, &self.history, self.local_peer_id);
         // I contatti legano i nostri dispositivi al nuovo account solo
         // vedendo la nuova prova.
         for contact in self.peers.iter().copied().collect::<Vec<_>>() {
@@ -7300,9 +7302,54 @@ impl ContactDevices {
     }
 }
 
+/// Avvisi di rotazione allegati a ogni prova di account, al massimo: uno per
+/// ciascuna delle ultime chiavi ritirate (ognuno pesa circa 5 KB).
+const MAX_ROTATION_NOTICES: usize = 2;
+
+/// La prova con cui i contatti riconoscono questo dispositivo. Se l'account
+/// è stato ruotato (un dispositivo revocato), porta con sé gli avvisi firmati
+/// dalle chiavi ritirate: chi conosceva il vecchio account passa al nuovo e
+/// smette di fidarsi dei dispositivi revocati, anche se era offline.
+fn own_account_proof(
+    identity: &AccountIdentity,
+    history: &History,
+    local_peer_id: PeerId,
+) -> Option<AccountProof> {
+    let mut proof = identity.proof(local_peer_id).ok()?;
+    let successor = identity.id();
+    let revoked = history
+        .revoked_devices()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(peer, _)| peer)
+        .take(crypto::MAX_ROTATION_REVOKED)
+        .collect::<Vec<_>>();
+    for key in history
+        .recent_retired_account_keys(MAX_ROTATION_NOTICES)
+        .unwrap_or_default()
+    {
+        let Ok(retired) = AccountIdentity::from_account_key(&key) else {
+            continue;
+        };
+        if retired.id() == successor {
+            continue;
+        }
+        if let Ok(rotation) = retired.rotation(&successor, revoked.clone()) {
+            proof.rotations.push(rotation);
+        }
+    }
+    Some(proof)
+}
+
 /// Esito del riconoscimento di una presence in ingresso.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct PresenceSource {
+    /// Dispositivi del contatto che il suo account dichiara revocati: da
+    /// bloccare.
+    revoked: Vec<PeerId>,
+    /// Un avviso di rotazione valido dichiara revocato proprio il peer che
+    /// abbiamo in rubrica per questo contatto: non si applica da solo.
+    revoked_contact_claim: Option<PeerId>,
     /// Contatto a cui attribuire la presence, se riconosciuto.
     contact: Option<PeerId>,
     /// Account che ha firmato la prova, se la firma è valida.
@@ -7327,6 +7374,60 @@ fn recognize_presence(
         .account
         .as_ref()
         .and_then(|proof| verify_account_proof(proof, peer));
+    // Avviso di rotazione: l'account che conosciamo per un contatto indica
+    // il suo successore. Conta solo se il nuovo account non è già noto.
+    if let (Some(new_id), Some(proof)) = (account.as_ref(), presence.account.as_ref()) {
+        let rotations = proof
+            .rotations
+            .iter()
+            .take(MAX_ROTATION_NOTICES * 2)
+            .filter(|_| !devices.contacts.contains_key(new_id));
+        for rotation in rotations {
+            let Some(old_id) = crypto::verify_account_rotation(rotation, new_id) else {
+                continue;
+            };
+            let Some(contact) = devices.contacts.get(&old_id).copied() else {
+                continue;
+            };
+            let listed = rotation
+                .revoked
+                .iter()
+                .filter_map(|device| device.parse::<PeerId>().ok())
+                .collect::<Vec<_>>();
+            if listed.contains(&peer) {
+                continue;
+            }
+            if listed.contains(&contact) {
+                // Chiunque abbia la vecchia chiave di account può firmare
+                // un avviso, anche il dispositivo revocato: sostituire da
+                // soli il peer in rubrica permetterebbe di rubare il
+                // contatto. Decide l'utente, con una richiesta di contatto.
+                devices.alias.remove(&peer);
+                return PresenceSource {
+                    account,
+                    revoked_contact_claim: Some(contact),
+                    ..PresenceSource::default()
+                };
+            }
+            // Si bloccano solo i dispositivi che abbiamo visto appartenere a
+            // questo contatto: un avviso non può farci bloccare altri.
+            let revoked = listed
+                .into_iter()
+                .filter(|device| devices.alias.get(device) == Some(&contact))
+                .collect();
+            devices.bind(contact, new_id.clone());
+            if peer != contact {
+                devices.alias.insert(peer, contact);
+            }
+            return PresenceSource {
+                contact: Some(contact),
+                bind: Some((contact, new_id.clone())),
+                account,
+                revoked,
+                ..PresenceSource::default()
+            };
+        }
+    }
     if known_contacts.contains(&peer) && !devices.is_device(peer) {
         let Some(account) = account else {
             return PresenceSource {
@@ -7356,6 +7457,7 @@ fn recognize_presence(
                 account: verified,
                 bind,
                 merge: Some((drop, keep)),
+                ..PresenceSource::default()
             };
         }
         let bind = devices
@@ -7365,7 +7467,7 @@ fn recognize_presence(
             contact: Some(peer),
             account: verified,
             bind,
-            merge: None,
+            ..PresenceSource::default()
         };
     }
     if let Some(contact) = devices.alias.get(&peer).copied() {
@@ -7409,6 +7511,36 @@ fn apply_presence_source(
     peer: PeerId,
     context: &mut PresenceBinding<'_>,
 ) -> Result<(), Box<dyn Error>> {
+    if let Some(claimed) = source.revoked_contact_claim {
+        // Torna uno sconosciuto: la sua presence diventa una richiesta di
+        // contatto, e l'utente viene avvisato una volta.
+        context.known_contacts.remove(&peer);
+        if !context.pending_contact_requests.contains_key(&peer) {
+            let name = context
+                .peer_names
+                .get(&claimed)
+                .cloned()
+                .unwrap_or_else(|| claimed.to_string());
+            log::warn!("{peer} dichiara revocato il dispositivo in rubrica {claimed}");
+            let _ = context.events.send(ClientEvent::Error {
+                message: format!(
+                    "Un altro dispositivo dell'account di {name} dichiara che quello con cui \
+                     parli è stato revocato. Prima di accettare la sua richiesta di contatto, \
+                     verifica con {name} per un'altra via."
+                ),
+            });
+        }
+    }
+    for revoked in &source.revoked {
+        if context.ignored_contacts.insert(*revoked) {
+            log::warn!("dispositivo revocato dal suo account: {revoked}");
+            context
+                .history
+                .block_contact(&revoked.to_string(), now_ms())?;
+            context.known_contacts.remove(revoked);
+            context.peer_names.remove(revoked);
+        }
+    }
     if let Some((contact, account)) = &source.bind {
         context
             .history
@@ -10882,6 +11014,153 @@ mod tests {
         );
         assert_eq!(source.contact, None);
         assert!(source.account.is_some());
+    }
+
+    fn rotated_presence(
+        retired: &AccountIdentity,
+        current: &AccountIdentity,
+        device: PeerId,
+        revoked: &[PeerId],
+    ) -> PresenceUpdate {
+        let mut proof = current.proof(device).unwrap();
+        proof.rotations.push(
+            retired
+                .rotation(
+                    &current.id(),
+                    revoked.iter().map(PeerId::to_string).collect(),
+                )
+                .unwrap(),
+        );
+        presence_update("Phillip", "online", true, &Some(proof), &None)
+    }
+
+    /// Audit A5: la revoca di un dispositivo arriva ai contatti con un avviso
+    /// firmato dal vecchio account, anche da un dispositivo che non è quello
+    /// in rubrica.
+    #[test]
+    fn account_rotation_reaches_contacts_and_blocks_the_revoked_device() {
+        let old = AccountIdentity::from_account_key(&[21; 32]).unwrap();
+        let new = AccountIdentity::from_account_key(&[22; 32]).unwrap();
+        let (contact, laptop, stolen, bystander) =
+            (test_peer(), test_peer(), test_peer(), test_peer());
+        let contacts = vec![card(contact, "msnnext://contact")];
+        let known = HashSet::from([contact, bystander]);
+        let mut devices = ContactDevices::default();
+        for device in [contact, laptop, stolen] {
+            recognize_presence(
+                &mut devices,
+                &known,
+                &contacts,
+                device,
+                &signed_presence(&old, device),
+            );
+        }
+        assert_eq!(devices.canonical(stolen), contact);
+
+        // Il portatile annuncia la rotazione: revocati il telefono rubato e,
+        // per dispetto, un nostro contatto che non c'entra.
+        let source = recognize_presence(
+            &mut devices,
+            &known,
+            &contacts,
+            laptop,
+            &rotated_presence(&old, &new, laptop, &[stolen, bystander]),
+        );
+        assert_eq!(source.contact, Some(contact));
+        assert_eq!(source.bind, Some((contact, new.id())));
+        // Si blocca solo ciò che era un dispositivo di QUEL contatto.
+        assert_eq!(source.revoked, vec![stolen]);
+        assert_eq!(devices.canonical(laptop), contact);
+        assert_eq!(devices.canonical(stolen), stolen);
+
+        // Il telefono rubato con la vecchia prova non è più riconosciuto.
+        let source = recognize_presence(
+            &mut devices,
+            &known,
+            &contacts,
+            stolen,
+            &signed_presence(&old, stolen),
+        );
+        assert_eq!(source.contact, None);
+
+        // Un avviso firmato da un account qualunque non sposta nulla.
+        let other = AccountIdentity::from_account_key(&[23; 32]).unwrap();
+        let intruder = test_peer();
+        let source = recognize_presence(
+            &mut devices,
+            &known,
+            &contacts,
+            intruder,
+            &rotated_presence(&other, &other, intruder, &[contact]),
+        );
+        assert_eq!(source.contact, None);
+        assert!(source.revoked.is_empty() && source.revoked_contact_claim.is_none());
+        assert_eq!(devices.accounts.get(&contact), Some(&new.id()));
+    }
+
+    /// Chi ha la vecchia chiave di account (anche il dispositivo revocato)
+    /// può firmare un avviso: se dichiara revocato il peer in rubrica non si
+    /// applica da solo, diventa una richiesta di contatto con avviso.
+    #[test]
+    fn rotation_that_revokes_the_address_book_device_needs_the_user() {
+        let old = AccountIdentity::from_account_key(&[24; 32]).unwrap();
+        let new = AccountIdentity::from_account_key(&[25; 32]).unwrap();
+        let (contact, laptop) = (test_peer(), test_peer());
+        let contacts = vec![card(contact, "msnnext://contact")];
+        let known = HashSet::from([contact]);
+        let mut devices = ContactDevices::default();
+        for device in [contact, laptop] {
+            recognize_presence(
+                &mut devices,
+                &known,
+                &contacts,
+                device,
+                &signed_presence(&old, device),
+            );
+        }
+        let source = recognize_presence(
+            &mut devices,
+            &known,
+            &contacts,
+            laptop,
+            &rotated_presence(&old, &new, laptop, &[contact]),
+        );
+        assert_eq!(source.contact, None);
+        assert_eq!(source.revoked_contact_claim, Some(contact));
+        assert!(source.bind.is_none() && source.revoked.is_empty());
+        // Il contatto in rubrica resta legato al suo account di prima.
+        assert_eq!(devices.accounts.get(&contact), Some(&old.id()));
+        assert_eq!(devices.canonical(laptop), laptop);
+    }
+
+    /// L'avviso viaggia dentro la prova di account: un client precedente lo
+    /// ignora e continua a leggere la presence.
+    #[test]
+    fn rotation_notice_is_ignored_by_older_clients() {
+        #[derive(serde::Deserialize)]
+        struct OldProof {
+            classic_public_key: Vec<u8>,
+        }
+        #[derive(serde::Deserialize)]
+        struct OldPresence {
+            display_name: String,
+            account: Option<OldProof>,
+        }
+        let old = AccountIdentity::from_account_key(&[26; 32]).unwrap();
+        let new = AccountIdentity::from_account_key(&[27; 32]).unwrap();
+        let device = test_peer();
+        let presence = rotated_presence(&old, &new, device, &[test_peer()]);
+        let bytes = cbor4ii::serde::to_vec(Vec::new(), &presence).unwrap();
+        let view: OldPresence = cbor4ii::serde::from_slice(&bytes).unwrap();
+        assert_eq!(view.display_name, "Phillip");
+        assert!(!view.account.unwrap().classic_public_key.is_empty());
+        // Una firma per un altro successore non vale.
+        let rotation = &presence.account.as_ref().unwrap().rotations[0];
+        assert_eq!(
+            crypto::verify_account_rotation(rotation, &new.id()),
+            Some(old.id())
+        );
+        assert_eq!(crypto::verify_account_rotation(rotation, &old.id()), None);
     }
 
     #[test]

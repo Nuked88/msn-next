@@ -132,6 +132,23 @@ pub struct AccountProof {
     pub ml_dsa_public_key: Vec<u8>,
     pub classic_signature: Vec<u8>,
     pub ml_dsa_signature: Vec<u8>,
+    /// Avvisi di rotazione: l'account che i contatti conoscevano dichiara che
+    /// questo è il suo successore e quali dispositivi ha revocato. `default`:
+    /// i client precedenti non li inviano e ignorano il campo.
+    #[serde(default)]
+    pub rotations: Vec<AccountRotation>,
+}
+
+/// Firmato dall'identità dell'account RITIRATO (chiavi pubbliche qui dentro):
+/// certifica l'id dell'account che lo sostituisce e i dispositivi revocati.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRotation {
+    pub classic_public_key: Vec<u8>,
+    pub ml_dsa_public_key: Vec<u8>,
+    pub classic_signature: Vec<u8>,
+    pub ml_dsa_signature: Vec<u8>,
+    /// Peer id dei dispositivi revocati.
+    pub revoked: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -10,7 +10,7 @@ use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
 };
 use libp2p::{identity::ed25519, PeerId};
-use msnnext_protocol::AccountProof;
+use msnnext_protocol::{AccountProof, AccountRotation};
 use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -71,7 +71,6 @@ impl AccountIdentity {
     }
 
     /// Identificatore stabile dell'account: hash delle due chiavi pubbliche.
-    #[cfg(test)]
     pub(crate) fn id(&self) -> String {
         account_id(&self.classic.public().to_bytes(), self.ml_dsa.public_key())
     }
@@ -85,8 +84,85 @@ impl AccountIdentity {
             ml_dsa_signature: self.ml_dsa.sign(&payload)?,
             classic_public_key,
             ml_dsa_public_key,
+            rotations: Vec::new(),
         })
     }
+
+    /// Avviso di rotazione firmato da QUESTA identità (quella ritirata):
+    /// indica l'account `successor` e i dispositivi revocati.
+    pub(crate) fn rotation(
+        &self,
+        successor: &str,
+        revoked: Vec<String>,
+    ) -> Result<AccountRotation, Box<dyn Error>> {
+        let classic_public_key = self.classic.public().to_bytes().to_vec();
+        let ml_dsa_public_key = self.ml_dsa.public_key().to_vec();
+        let payload =
+            account_rotation_payload(&classic_public_key, &ml_dsa_public_key, successor, &revoked);
+        Ok(AccountRotation {
+            classic_signature: self.classic.sign(&payload),
+            ml_dsa_signature: self.ml_dsa.sign(&payload)?,
+            classic_public_key,
+            ml_dsa_public_key,
+            revoked,
+        })
+    }
+}
+
+/// Verifica che `rotation` indichi proprio `successor` e restituisce l'id
+/// dell'account ritirato che l'ha firmata.
+pub(crate) fn verify_account_rotation(
+    rotation: &AccountRotation,
+    successor: &str,
+) -> Option<String> {
+    if rotation.revoked.len() > MAX_ROTATION_REVOKED
+        || rotation.revoked.iter().any(|peer| peer.len() > 128)
+    {
+        return None;
+    }
+    let payload = account_rotation_payload(
+        &rotation.classic_public_key,
+        &rotation.ml_dsa_public_key,
+        successor,
+        &rotation.revoked,
+    );
+    let classic = ed25519::PublicKey::try_from_bytes(&rotation.classic_public_key).ok()?;
+    if !classic.verify(&payload, &rotation.classic_signature) {
+        return None;
+    }
+    if !MlDsaIdentity::verify(
+        &rotation.ml_dsa_public_key,
+        &payload,
+        &rotation.ml_dsa_signature,
+    ) {
+        return None;
+    }
+    Some(account_id(
+        &rotation.classic_public_key,
+        &rotation.ml_dsa_public_key,
+    ))
+}
+
+/// Dispositivi revocati elencati in un avviso di rotazione, al massimo.
+pub(crate) const MAX_ROTATION_REVOKED: usize = 32;
+
+fn account_rotation_payload(
+    classic: &[u8],
+    ml_dsa: &[u8],
+    successor: &str,
+    revoked: &[String],
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(classic.len() + ml_dsa.len() + 256);
+    payload.extend_from_slice(b"msnnext account rotation v1");
+    payload.extend_from_slice(classic);
+    payload.extend_from_slice(ml_dsa);
+    payload.extend_from_slice(&(successor.len() as u32).to_be_bytes());
+    payload.extend_from_slice(successor.as_bytes());
+    for peer in revoked {
+        payload.extend_from_slice(&(peer.len() as u32).to_be_bytes());
+        payload.extend_from_slice(peer.as_bytes());
+    }
+    payload
 }
 
 /// Verifica che `proof` certifichi proprio `device` e restituisce l'id

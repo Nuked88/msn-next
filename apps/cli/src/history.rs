@@ -561,6 +561,16 @@ impl History {
         Ok(())
     }
 
+    /// Blocca un peer senza passare dalla rubrica: per un dispositivo che il
+    /// suo stesso account ha revocato.
+    pub fn block_contact(&self, peer: &str, changed_at_ms: u64) -> Result<(), Box<dyn Error>> {
+        self.commit_local(SyncOperation::DeleteContact {
+            peer: peer.to_owned(),
+            changed_at_ms,
+        })?;
+        Ok(())
+    }
+
     /// Fonde due contatti che si sono rivelati la stessa persona (stesso
     /// account): la cronologia del duplicato passa sotto il contatto superstite
     /// e la voce duplicata sparisce dalla rubrica. Usa solo operazioni di sync
@@ -755,6 +765,25 @@ impl History {
             params![key_id.as_slice(), self.seal(key)?],
         )?;
         Ok(())
+    }
+
+    /// Le ultime chiavi di account ritirate, dalla più recente: servono a
+    /// firmare gli avvisi di rotazione per i contatti.
+    pub fn recent_retired_account_keys(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<[u8; 32]>, Box<dyn Error>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT account_key FROM retired_account_keys ORDER BY rowid DESC LIMIT ?1")?;
+        let rows = statement.query_map([limit as u64], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut keys = Vec::new();
+        for row in rows {
+            if let Ok(key) = self.unseal(&row?) {
+                keys.extend(<[u8; 32]>::try_from(key));
+            }
+        }
+        Ok(keys)
     }
 
     pub fn retired_account_key(
