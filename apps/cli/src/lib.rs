@@ -75,6 +75,8 @@ const TEXT_HISTORY_PREFIX: &str = "msnnext-text-v1:";
 /// Richieste di contatto mostrate e in attesa di risposta.
 const MAX_PENDING_CONTACT_REQUESTS: usize = 20;
 const MAX_PENDING_INBOUND_OFFERS: usize = 8;
+/// Indirizzi esterni confermati tramite identify.
+const MAX_EXTERNAL_ADDRESSES: usize = 16;
 /// Emoticon ricevute in attesa di salvataggio (fino a ~350 KB l'una).
 const MAX_PENDING_EMOTICONS: usize = 64;
 /// Avatar annunciati in attesa di essere richiesti.
@@ -1084,7 +1086,9 @@ async fn run_node(
     let handshake_retries = HashMap::<PeerId, u8>::new();
     // Affidabilità messaggi: coda per-peer quando la sessione non è pronta, e
     // tracciamento (peer, evento, tentativi, invio) per retry e timeout.
-    let outbox = HashMap::<PeerId, VecDeque<(ChatEvent, u8)>>::new();
+    // I messaggi rimasti in coda alla chiusura precedente ripartono da qui.
+    let (outbox, saved_outbox) = load_outbox(&history);
+    let recent_events = RecentEvents::default();
     let pending_messages = HashMap::<request_response::OutboundRequestId, PendingMessage>::new();
     let delivery_tick = tokio::time::interval(DELIVERY_CHECK_INTERVAL);
     #[cfg(test)]
@@ -1300,6 +1304,8 @@ async fn run_node(
         pending_handshakes,
         handshake_retries,
         outbox,
+        saved_outbox,
+        recent_events,
         pending_messages,
         delivery_tick,
         #[cfg(test)]
@@ -1371,6 +1377,7 @@ async fn run_node(
             }
         }
         .await;
+        node.save_outbox();
         match step {
             Ok(LoopFlow::Continue) => {}
             Ok(LoopFlow::Stop) => break,
@@ -1378,6 +1385,133 @@ async fn run_node(
         }
     }
     Ok(())
+}
+
+/// Messaggi in uscita salvati su disco al massimo: oltre, i più recenti
+/// restano solo in memoria.
+const MAX_SAVED_OUTBOX: usize = 500;
+
+/// Solo ciò che l'utente ha scritto (o cancellato per tutti) sopravvive a un
+/// riavvio; trilli, presence e offerte di file no. Ritorna l'id dell'evento.
+fn outbox_id(event: &ChatEvent) -> Option<[u8; 16]> {
+    match event {
+        ChatEvent::Text(message) => Some(message.id),
+        ChatEvent::GroupText(group) => Some(group.message.id),
+        ChatEvent::DeleteMessage(request) => Some(request.id),
+        _ => None,
+    }
+    .filter(|id| *id != [0; 16])
+}
+
+type Outbox = HashMap<PeerId, VecDeque<(ChatEvent, u8)>>;
+
+fn outbox_entry_mark(peer: &PeerId, event: &ChatEvent) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let id = outbox_id(event)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    peer.hash(&mut hasher);
+    id.hash(&mut hasher);
+    std::mem::discriminant(event).hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// Impronta economica di ciò che andrebbe salvato: numero di voci e XOR dei
+/// loro hash. Cambia quando un messaggio entra in coda o viene confermato.
+fn outbox_mark(
+    outbox: &Outbox,
+    pending: &HashMap<request_response::OutboundRequestId, PendingMessage>,
+) -> (usize, u64) {
+    let queued = outbox
+        .iter()
+        .flat_map(|(peer, queue)| queue.iter().map(move |(event, _)| (peer, event)));
+    let sent = pending.values().map(|(peer, event, _, _)| (peer, event));
+    queued
+        .chain(sent)
+        .filter_map(|(peer, event)| outbox_entry_mark(peer, event))
+        .fold((0, 0), |(count, mark), entry| (count + 1, mark ^ entry))
+}
+
+/// Le voci da salvare: prima ciò che è già partito e aspetta conferma, poi
+/// la coda, ciascuna come (destinatario, evento) serializzato.
+fn outbox_entries(
+    outbox: &Outbox,
+    pending: &HashMap<request_response::OutboundRequestId, PendingMessage>,
+) -> Vec<Vec<u8>> {
+    let mut sent = pending
+        .values()
+        .map(|(peer, event, _, sent_at)| (*sent_at, peer, event))
+        .collect::<Vec<_>>();
+    sent.sort_by_key(|(sent_at, _, _)| *sent_at);
+    let queued = outbox
+        .iter()
+        .flat_map(|(peer, queue)| queue.iter().map(move |(event, _)| (peer, event)));
+    sent.into_iter()
+        .map(|(_, peer, event)| (peer, event))
+        .chain(queued)
+        .filter(|(_, event)| outbox_id(event).is_some())
+        .take(MAX_SAVED_OUTBOX)
+        .filter_map(|(peer, event)| {
+            cbor4ii::serde::to_vec(Vec::new(), &(peer.to_string(), event)).ok()
+        })
+        .collect()
+}
+
+fn load_outbox(history: &History) -> (Outbox, (usize, u64)) {
+    let mut outbox = Outbox::new();
+    for entry in history.load_outbox().unwrap_or_default() {
+        let Ok((peer, event)) = cbor4ii::serde::from_slice::<(String, ChatEvent)>(&entry) else {
+            continue;
+        };
+        let Ok(peer) = peer.parse::<PeerId>() else {
+            continue;
+        };
+        if outbox_id(&event).is_some() {
+            outbox.entry(peer).or_default().push_back((event, 0));
+        }
+    }
+    let mark = outbox_mark(&outbox, &HashMap::new());
+    (outbox, mark)
+}
+
+/// Id degli eventi ricevuti di recente che la cronologia non permette di
+/// riconoscere (messaggi di gruppo, trilli): un reinvio dopo una conferma
+/// persa non li mostra due volte.
+#[derive(Default)]
+struct RecentEvents {
+    order: VecDeque<(PeerId, [u8; 16])>,
+    seen: HashSet<(PeerId, [u8; 16])>,
+}
+
+impl RecentEvents {
+    const CAPACITY: usize = 1024;
+
+    fn key(peer: PeerId, event: &ChatEvent) -> Option<(PeerId, [u8; 16])> {
+        match event {
+            ChatEvent::GroupText(group) => Some(group.message.id),
+            ChatEvent::Nudge(nudge) => Some(nudge.id),
+            _ => None,
+        }
+        .filter(|id| *id != [0; 16])
+        .map(|id| (peer, id))
+    }
+
+    fn contains(&self, peer: PeerId, event: &ChatEvent) -> bool {
+        Self::key(peer, event).is_some_and(|key| self.seen.contains(&key))
+    }
+
+    fn remember(&mut self, peer: PeerId, event: &ChatEvent) {
+        let Some(key) = Self::key(peer, event) else {
+            return;
+        };
+        if self.seen.insert(key) {
+            self.order.push_back(key);
+            if self.order.len() > Self::CAPACITY {
+                if let Some(old) = self.order.pop_front() {
+                    self.seen.remove(&old);
+                }
+            }
+        }
+    }
 }
 
 /// Stato del nodo tra un evento e l'altro del loop di `run_node`. Ogni
@@ -1422,6 +1556,9 @@ struct Node {
     pending_handshakes: Handshakes,
     handshake_retries: HashMap<PeerId, u8>,
     outbox: HashMap<PeerId, VecDeque<(ChatEvent, u8)>>,
+    /// Impronta della coda come è salvata su disco (vedi `outbox_mark`).
+    saved_outbox: (usize, u64),
+    recent_events: RecentEvents,
     pending_messages: HashMap<request_response::OutboundRequestId, PendingMessage>,
     delivery_tick: tokio::time::Interval,
     #[cfg(test)]
@@ -1745,6 +1882,21 @@ impl Node {
             )?;
         }
         Ok(LoopFlow::Continue)
+    }
+
+    /// Salva su disco i messaggi non ancora confermati, se sono cambiati
+    /// dall'ultimo salvataggio: chiudere l'app con un contatto offline non
+    /// li fa più sparire.
+    fn save_outbox(&mut self) {
+        let mark = outbox_mark(&self.outbox, &self.pending_messages);
+        if mark == self.saved_outbox {
+            return;
+        }
+        let entries = outbox_entries(&self.outbox, &self.pending_messages);
+        match self.history.replace_outbox(&entries) {
+            Ok(()) => self.saved_outbox = mark,
+            Err(error) => log::warn!("coda dei messaggi non salvata: {error}"),
+        }
     }
 
     fn on_delivery_tick(&mut self) -> Result<LoopFlow, Box<dyn Error>> {
@@ -2835,7 +2987,16 @@ impl Node {
                     };
                     swarm.behaviour_mut().kad.add_address(&peer_id, address);
                 }
-                swarm.add_external_address(info.observed_addr);
+                // L'indirizzo che un peer dice di vedere finisce tra quelli
+                // annunciati: vale solo se lo dice un nodo dell'infrastruttura
+                // o un contatto, e mai oltre un numero fisso. Un relay ascolta
+                // chiunque, perché è così che scopre il proprio indirizzo.
+                let trusted = args.relay_server
+                    || infrastructure_peers.contains(&peer_id)
+                    || known_contacts.contains(&peer_id);
+                if trusted && swarm.external_addresses().count() < MAX_EXTERNAL_ADDRESSES {
+                    swarm.add_external_address(info.observed_addr);
+                }
             }
             SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
                 id,
@@ -3192,7 +3353,14 @@ impl Node {
                     } else {
                         Err("usa il protocollo chat cifrato")
                     };
+                let is_known_peer = known_contacts.contains(&peer)
+                    || known_devices.contains_key(&peer)
+                    || infrastructure_peers.contains(&peer);
                 let (response, valid) = match validation {
+                    // Uno sconosciuto può solo presentarsi: la sua presence
+                    // diventa al più una richiesta di contatto (con tetto),
+                    // senza toccare nomi, avatar o altro stato dei contatti.
+                    Ok(()) if !is_known_peer => (ProtocolResponse::Ack, true),
                     Ok(()) => (
                         receive_event(
                             contact,
@@ -3226,9 +3394,6 @@ impl Node {
                     .send_response(channel, response)
                     .ok();
                 if valid {
-                    let is_known_peer = known_contacts.contains(&peer)
-                        || known_devices.contains_key(&peer)
-                        || infrastructure_peers.contains(&peer);
                     if !is_known_peer {
                         // Presence non sollecitata da uno sconosciuto: niente
                         // auto-aggiunta. Chiedi conferma all'utente una volta.
@@ -3346,6 +3511,7 @@ impl Node {
     ) -> Result<LoopFlow, Box<dyn Error>> {
         let Node {
             history,
+            recent_events,
             ignored_contacts,
             local_peer_id,
             account_proof,
@@ -3628,7 +3794,7 @@ impl Node {
                             }
                             // Un reinvio dopo un timeout può far arrivare due volte
                             // lo stesso messaggio: confermalo senza mostrarlo di nuovo.
-                            if already_received(history, &envelope.event) {
+                            if already_received(history, recent_events, contact, &envelope.event) {
                                 #[cfg(test)]
                                 let _ = events.send(ClientEvent::ContactStatus {
                                     peer_id: contact.to_string(),
@@ -3667,6 +3833,9 @@ impl Node {
                                 let _ = events.send(event);
                             }
                             emit_contact_status(events, contact, &envelope.event);
+                            if matches!(response, ProtocolResponse::Ack) {
+                                recent_events.remember(contact, &envelope.event);
+                            }
                             response
                         }
                         Err(error) => ProtocolResponse::Rejected(error.into()),
@@ -5727,6 +5896,7 @@ impl Node {
             avatar_cache,
             wanted_avatars,
             attachment_receiver,
+            outbox,
             events,
             ..
         } = self;
@@ -5776,6 +5946,7 @@ impl Node {
                     Ok(()) => {
                         avatar_cache.remove(&peer.to_string());
                         wanted_avatars.remove(&peer);
+                        outbox.remove(&peer);
                         // Bloccare una persona blocca tutti i suoi dispositivi.
                         for device in contact_devices.forget(peer) {
                             attachments
@@ -5783,6 +5954,7 @@ impl Node {
                             history.delete_contact(&device.to_string())?;
                             avatar_cache.remove(&device.to_string());
                             wanted_avatars.remove(&device);
+                            outbox.remove(&device);
                             ignored_contacts.insert(device);
                             known_contacts.remove(&device);
                             peer_names.remove(&device);
@@ -8346,7 +8518,15 @@ fn conversation_id(first: PeerId, second: PeerId) -> [u8; 32] {
 
 /// Un testo con questo id è già in cronologia (arrivato con un invio
 /// precedente).
-fn already_received(history: &History, event: &ChatEvent) -> bool {
+fn already_received(
+    history: &History,
+    recent: &RecentEvents,
+    peer: PeerId,
+    event: &ChatEvent,
+) -> bool {
+    if recent.contains(peer, event) {
+        return true;
+    }
     match event {
         ChatEvent::Text(message) if message.id != [0u8; 16] => history
             .event_meta(&hex_group_id(&message.id))
@@ -8625,14 +8805,6 @@ fn receive_event(peer: PeerId, event: &ChatEvent, context: &mut Incoming<'_>) ->
                 ProtocolResponse::Ack
             }
         },
-        ChatEvent::EmoticonOffer(offer)
-            if !context
-                .pending_emoticons
-                .contains_key(&offer.metadata.asset_id)
-                && context.pending_emoticons.len() >= MAX_PENDING_EMOTICONS =>
-        {
-            ProtocolResponse::Rejected("troppe emoticon in attesa".into())
-        }
         ChatEvent::EmoticonOffer(offer) => receive_emoticon_offer(peer, offer, context),
         ChatEvent::AttachmentOffer(manifest) => {
             match context.attachments.accept_offer(manifest.clone()) {
@@ -8792,7 +8964,11 @@ fn receive_emoticon_offer(
     if !context.pending_emoticons.contains_key(&asset_id)
         && context.pending_emoticons.len() >= MAX_PENDING_EMOTICONS
     {
-        return ProtocolResponse::Rejected("troppe emoticon in attesa".into());
+        // Piena: esce un'altra offerta mai salvata, invece di rifiutare per
+        // sempre le nuove. L'immagine resta comunque nella cache ricodificata.
+        if let Some(evicted) = context.pending_emoticons.keys().next().copied() {
+            context.pending_emoticons.remove(&evicted);
+        }
     }
     if let Err(error) = validate_offer(offer) {
         return ProtocolResponse::Rejected(error.to_string());
@@ -12187,6 +12363,95 @@ mod tests {
             original.len()
         );
         assert!(thumbnail_data_url(b"non un'immagine").is_err());
+    }
+
+    /// Audit M13: i messaggi in coda per un contatto offline sopravvivono al
+    /// riavvio; trilli e altri eventi effimeri no.
+    #[test]
+    fn queued_messages_survive_a_restart() {
+        let root = test_root("outbox");
+        let history = History::open(&root.join("history.db"), [3; 32]).unwrap();
+        let peer = PeerId::random();
+        let text = |body: &str, id: u8| {
+            ChatEvent::Text(TextMessage {
+                text: body.into(),
+                emoticons: Vec::new(),
+                id: [id; 16],
+            })
+        };
+        let mut outbox = Outbox::new();
+        outbox.entry(peer).or_default().extend([
+            (text("primo", 1), 0),
+            (
+                ChatEvent::Nudge(Nudge {
+                    id: [9; 16],
+                    intensity: 1,
+                    timestamp_ms: 1,
+                }),
+                0,
+            ),
+            (text("secondo", 2), 2),
+        ]);
+        let pending = HashMap::new();
+        assert_eq!(outbox_mark(&outbox, &pending).0, 2);
+        history
+            .replace_outbox(&outbox_entries(&outbox, &pending))
+            .unwrap();
+        // Su disco non c'è il destinatario in chiaro.
+        drop(history);
+        let raw = fs::read(root.join("history.db")).unwrap();
+        let needle = peer.to_string();
+        assert!(!raw
+            .windows(needle.len())
+            .any(|part| part == needle.as_bytes()));
+
+        let history = History::open(&root.join("history.db"), [3; 32]).unwrap();
+        let (loaded, mark) = load_outbox(&history);
+        assert_eq!(mark, outbox_mark(&outbox, &pending));
+        let queue = loaded.get(&peer).unwrap();
+        assert_eq!(
+            queue
+                .iter()
+                .map(|(event, _)| event.clone())
+                .collect::<Vec<_>>(),
+            vec![text("primo", 1), text("secondo", 2)]
+        );
+        // Coda svuotata: al riavvio successivo non riparte nulla.
+        history.replace_outbox(&[]).unwrap();
+        assert!(load_outbox(&history).0.is_empty());
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// Audit M14: messaggi di gruppo e trilli reinviati dopo una conferma
+    /// persa si riconoscono dall'id.
+    #[test]
+    fn resent_group_texts_and_nudges_are_recognised() {
+        let peer = PeerId::random();
+        let nudge = ChatEvent::Nudge(Nudge {
+            id: [4; 16],
+            intensity: 1,
+            timestamp_ms: 1,
+        });
+        let mut recent = RecentEvents::default();
+        assert!(!recent.contains(peer, &nudge));
+        recent.remember(peer, &nudge);
+        assert!(recent.contains(peer, &nudge));
+        // Stesso id da un altro contatto: non è un doppione.
+        assert!(!recent.contains(PeerId::random(), &nudge));
+        for index in 0..RecentEvents::CAPACITY as u32 {
+            let mut id = [1; 16];
+            id[..4].copy_from_slice(&index.to_be_bytes());
+            recent.remember(
+                peer,
+                &ChatEvent::Nudge(Nudge {
+                    id,
+                    intensity: 1,
+                    timestamp_ms: 1,
+                }),
+            );
+        }
+        assert_eq!(recent.seen.len(), RecentEvents::CAPACITY);
+        assert!(!recent.contains(peer, &nudge));
     }
 
     /// Un'emoticon creata da un file locale parte ricodificata: niente dati

@@ -9,6 +9,7 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub const CHUNK_SIZE: usize = 256 * 1024;
@@ -17,6 +18,13 @@ const MAX_PREVIEW_BYTES: u64 = 50 * 1024 * 1024;
 /// Trasferimenti in arrivo tenuti in memoria allo stesso tempo: oltre questo
 /// numero le nuove offerte vengono rifiutate finché uno non finisce.
 pub const MAX_ACTIVE_INCOMING: usize = 32;
+/// Un trasferimento in arrivo fermo da così tanto lascia il posto ai nuovi;
+/// le parti già ricevute restano su disco per riprenderlo.
+const STALE_TRANSFER: Duration = Duration::from_secs(30 * 60);
+/// Parti di trasferimenti mai completati: dopo due settimane si eliminano.
+const ABANDONED_PARTS_TTL: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// Segna che i file delle versioni senza cifratura sono già stati convertiti.
+const LEGACY_SEALED_MARKER: &str = ".sealed-v1";
 
 pub fn build_manifest(path: &Path) -> Result<AttachmentManifest, Box<dyn Error>> {
     let size = fs::metadata(path)?.len();
@@ -148,6 +156,7 @@ struct LocalReference {
 struct ActiveTransfer {
     manifest: AttachmentManifest,
     missing: HashSet<u32>,
+    last_activity: Instant,
 }
 
 pub struct CompletedAttachment {
@@ -166,6 +175,7 @@ impl Receiver {
             active: HashMap::new(),
         };
         receiver.vault.seal_legacy_files();
+        receiver.vault.prune_abandoned_parts();
         receiver
     }
 
@@ -187,6 +197,12 @@ impl Receiver {
             {
                 return Ok((vec![], Some(Completion::Ready(completed(&manifest)))));
             }
+        }
+        if !self.active.contains_key(&manifest.attachment_id)
+            && self.active.len() >= MAX_ACTIVE_INCOMING
+        {
+            self.active
+                .retain(|_, transfer| transfer.last_activity.elapsed() < STALE_TRANSFER);
         }
         if !self.active.contains_key(&manifest.attachment_id)
             && self.active.len() >= MAX_ACTIVE_INCOMING
@@ -219,6 +235,7 @@ impl Receiver {
             ActiveTransfer {
                 manifest,
                 missing: missing.iter().copied().collect(),
+                last_activity: Instant::now(),
             },
         );
         Ok((missing, None))
@@ -251,6 +268,7 @@ impl Receiver {
             .active
             .get_mut(&chunk.attachment_id)
             .is_some_and(|transfer| {
+                transfer.last_activity = Instant::now();
                 transfer.missing.remove(&chunk.index);
                 transfer.missing.is_empty()
             });
@@ -505,7 +523,41 @@ impl Vault {
             .map_err(|_| "allegato non decifrabile".into())
     }
 
+    /// Elimina le parti dei trasferimenti abbandonati da tempo: senza, un
+    /// file mai completato restava su disco per sempre.
+    fn prune_abandoned_parts(&self) {
+        let Ok(directories) = fs::read_dir(self.root.join(".parts")) else {
+            return;
+        };
+        let now = SystemTime::now();
+        for directory in directories.flatten() {
+            let abandoned = directory
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > ABANDONED_PARTS_TTL);
+            if abandoned {
+                fs::remove_dir_all(directory.path()).ok();
+            }
+        }
+    }
+
+    /// Cifra i file lasciati in chiaro dalle prime versioni. Si fa una volta
+    /// sola: rileggere e decifrare ogni parte a ogni avvio bloccava il nodo
+    /// in proporzione ai download in sospeso.
     fn seal_legacy_files(&self) {
+        let marker = self.root.join(LEGACY_SEALED_MARKER);
+        if marker.exists() {
+            return;
+        }
+        self.seal_legacy_files_once();
+        if fs::create_dir_all(&self.root).is_ok() {
+            fs::write(marker, b"").ok();
+        }
+    }
+
+    fn seal_legacy_files_once(&self) {
         if let Ok(directories) = fs::read_dir(self.root.join(".parts")) {
             for directory in directories.flatten() {
                 let Ok(parts) = fs::read_dir(directory.path()) else {
@@ -527,7 +579,12 @@ impl Vault {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() || path.extension().is_some_and(|ext| ext == "vault") {
+            if !path.is_file()
+                || path.extension().is_some_and(|ext| ext == "vault")
+                || path
+                    .file_name()
+                    .is_some_and(|name| name == LEGACY_SEALED_MARKER)
+            {
                 continue;
             }
             let Ok(bytes) = fs::read(&path) else { continue };

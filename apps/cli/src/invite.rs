@@ -23,9 +23,14 @@ use std::{collections::HashMap, fmt, sync::OnceLock, time::Duration};
 use zeroize::Zeroizing;
 
 pub const INVITE_VALIDITY: Duration = Duration::from_secs(10 * 60);
-/// Tentativi SPAKE2 accettati per invito: con 33 bit di parole, chi prova a
-/// indovinare ha 3 possibilità su 8,6 miliardi prima che il codice si bruci.
+/// Tentativi SPAKE2 accettati per invito da uno stesso peer: bastano per un
+/// errore di battitura.
 pub const MAX_INVITE_ATTEMPTS: u8 = 3;
+/// Tentativi accettati in tutto prima che il codice si bruci. Il nameplate è
+/// pubblico nella DHT: con un tetto di 3 bastava un peer qualunque per
+/// bruciare l'invito di un altro. Così ne servono molti, e chi prova a
+/// indovinare ha comunque 32 possibilità su 8,6 miliardi (33 bit di parole).
+pub const MAX_INVITE_TOTAL_ATTEMPTS: u8 = 32;
 /// Provider da provare per un nameplate: due inviti con lo stesso numero sono
 /// rari, ma possibili.
 pub const MAX_INVITE_CANDIDATES: usize = 3;
@@ -218,6 +223,7 @@ pub struct ActiveInvite {
     pub code: InviteCode,
     pub expires_at_ms: u64,
     attempts: u8,
+    attempts_by_peer: HashMap<PeerId, u8>,
     sessions: HashMap<PeerId, SessionKeys>,
 }
 
@@ -227,6 +233,7 @@ impl ActiveInvite {
             code: InviteCode::generate(),
             expires_at_ms: now_ms + INVITE_VALIDITY.as_millis() as u64,
             attempts: 0,
+            attempts_by_peer: HashMap::new(),
             sessions: HashMap::new(),
         }
     }
@@ -237,7 +244,7 @@ impl ActiveInvite {
 
     /// Bruciato: scaduto o con tutti i tentativi consumati.
     pub fn exhausted(&self, now_ms: u64) -> bool {
-        self.expired(now_ms) || self.attempts >= MAX_INVITE_ATTEMPTS
+        self.expired(now_ms) || self.attempts >= MAX_INVITE_TOTAL_ATTEMPTS
     }
 
     /// Risponde al primo messaggio SPAKE2 di `joiner` con il proprio e con la
@@ -256,6 +263,11 @@ impl ActiveInvite {
         if self.exhausted(now_ms) || nameplate != self.code.nameplate {
             return Err(INVITE_EXPIRED);
         }
+        let by_peer = self.attempts_by_peer.entry(joiner).or_default();
+        if *by_peer >= MAX_INVITE_ATTEMPTS {
+            return Err(INVITE_EXPIRED);
+        }
+        *by_peer += 1;
         self.attempts += 1;
         let (id_inviter, id_joiner) = spake_identities(inviter, joiner);
         let password = self.code.password();
@@ -433,18 +445,25 @@ mod tests {
                 Some(INVITE_WRONG_CODE)
             );
         }
-        // Tentativi finiti: neppure il codice giusto viene più accettato.
-        let (_, request) = JoinSession::start(invite.code, inviter, joiner);
-        let InviteRequest::Start { nameplate, message } = request else {
-            unreachable!()
-        };
-        assert!(invite.exhausted(1));
-        assert_eq!(
+        // Tentativi di quel peer finiti: da lui neppure il codice giusto
+        // viene più accettato, ma l'invito resta valido per gli altri.
+        let start = |invite: &mut ActiveInvite, joiner: PeerId| {
+            let (_, request) = JoinSession::start(invite.code, inviter, joiner);
+            let InviteRequest::Start { nameplate, message } = request else {
+                unreachable!()
+            };
             invite
                 .start(inviter, joiner, nameplate, &message, b"alice", 1)
-                .err(),
-            Some(INVITE_EXPIRED)
-        );
+                .map(|_| ())
+        };
+        assert_eq!(start(&mut invite, joiner).err(), Some(INVITE_EXPIRED));
+        assert!(!invite.exhausted(1));
+        assert!(start(&mut invite, peer()).is_ok());
+        // Tanti peer diversi bruciano comunque l'invito.
+        while !invite.exhausted(1) {
+            start(&mut invite, peer()).unwrap();
+        }
+        assert_eq!(start(&mut invite, peer()).err(), Some(INVITE_EXPIRED));
     }
 
     #[test]

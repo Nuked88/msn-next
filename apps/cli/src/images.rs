@@ -328,6 +328,18 @@ pub struct AvatarCache {
 impl AvatarCache {
     pub fn new(dir: PathBuf, key: CacheKey) -> Self {
         remove_plain_files(&dir);
+        // Anche ciò che questa chiave non apre (identità cambiata): non
+        // servirebbe più a nessuno.
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let readable = fs::read(entry.path())
+                    .ok()
+                    .is_some_and(|sealed| key.open(&sealed).is_some());
+                if !readable {
+                    fs::remove_file(entry.path()).ok();
+                }
+            }
+        }
         Self { dir, key }
     }
 

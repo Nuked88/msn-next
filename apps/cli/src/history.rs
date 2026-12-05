@@ -186,6 +186,10 @@ impl History {
         CREATE TABLE IF NOT EXISTS pq_identities (
             peer TEXT PRIMARY KEY,
             ml_dsa_public_key BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS outbox (
+            id INTEGER PRIMARY KEY,
+            entry BLOB NOT NULL
         );",
         )?;
         if !column_exists(&connection, "contacts", "account_id")? {
@@ -345,6 +349,36 @@ impl History {
             });
         }
         Ok(entries)
+    }
+
+    /// Messaggi in uscita non ancora confermati (destinatario + evento, già
+    /// serializzati dal chiamante). Restano solo su questo dispositivo: non
+    /// passano dal sync. Le righe non decifrabili si ignorano.
+    pub fn load_outbox(&self) -> Result<Vec<Vec<u8>>, Box<dyn Error>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT entry FROM outbox ORDER BY id")?;
+        let rows = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.extend(self.unseal(&row?));
+        }
+        Ok(entries)
+    }
+
+    /// Sostituisce la coda salvata con quella attuale. Il destinatario sta
+    /// dentro la voce cifrata: su disco non resta chi aspetta un messaggio.
+    pub fn replace_outbox(&self, entries: &[Vec<u8>]) -> Result<(), Box<dyn Error>> {
+        let transaction = self.connection.unchecked_transaction()?;
+        transaction.execute("DELETE FROM outbox", [])?;
+        for entry in entries {
+            transaction.execute(
+                "INSERT INTO outbox (entry) VALUES (?1)",
+                [self.seal(entry)?],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     /// I corpi (decifrati) degli eventi "file" di una conversazione, o di
@@ -1386,6 +1420,7 @@ pub fn rekey_database(
         ("group_chats", "definition"),
         ("linked_devices", "addresses"),
         ("sync_log", "payload"),
+        ("outbox", "entry"),
     ] {
         let exists = transaction
             .query_row(
