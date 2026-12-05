@@ -200,6 +200,9 @@ jobs:
         working-directory: apps/desktop
         run: |
           echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          # SQLCipher compila OpenSSL per Android: senza questo cerca un
+          # "aarch64-linux-android-ranlib" che l'NDK non ha più.
+          echo "RANLIB_aarch64_linux_android=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ranlib" >> "$GITHUB_ENV"
           NDK_HOME="$ANDROID_NDK_LATEST_HOME" npm run tauri -- android init --ci
           # Permesso di installazione e FileProvider per gli aggiornamenti in-app.
           ../../scripts/patch-android-project.sh src-tauri/gen/android
