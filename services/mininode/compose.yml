@@ -4,6 +4,12 @@ services:
       context: ../..
       dockerfile: services/mininode/Dockerfile
     restart: unless-stopped
+    # Log limitati: niente crescita infinita su disco e poca storia conservata.
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
     ports:
       - "4001:4001/tcp"
       - "4001:4001/udp"

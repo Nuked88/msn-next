@@ -98,7 +98,11 @@ const RELAY_MAX_CIRCUIT_BYTES: u64 = attachments::MAX_FILE_BYTES + 64 * 1024 * 1
 const RELAY_MAX_CIRCUIT_DURATION: Duration = Duration::from_secs(6 * 60 * 60);
 /// Circuiti aperti per peer sorgente: limita quanto un singolo estraneo può
 /// occupare il relay pubblico.
-const RELAY_MAX_CIRCUITS_PER_PEER: usize = 2;
+const RELAY_MAX_CIRCUITS_PER_PEER: usize = 8;
+/// I default di libp2p (16 circuiti, 128 prenotazioni) bastano a pochi
+/// utenti: oltre, chi è dietro NAT resta irraggiungibile.
+const RELAY_MAX_CIRCUITS: usize = 1024;
+const RELAY_MAX_RESERVATIONS: usize = 4096;
 const DEFAULT_RELAY_ADDRESS: &str =
     "/ip4/173.212.233.151/tcp/4001/p2p/12D3KooWCQBCLXYhjkhay3hXTrhrNF8ZjRLd8qHL2nD2iufais4k";
 type AccountKeyStore = Arc<dyn Fn([u8; 32]) -> Result<(), String> + Send + Sync>;
@@ -875,6 +879,8 @@ fn build_swarm(
                             max_circuit_bytes: RELAY_MAX_CIRCUIT_BYTES,
                             max_circuit_duration: RELAY_MAX_CIRCUIT_DURATION,
                             max_circuits_per_peer: RELAY_MAX_CIRCUITS_PER_PEER,
+                            max_circuits: RELAY_MAX_CIRCUITS,
+                            max_reservations: RELAY_MAX_RESERVATIONS,
                             ..relay::Config::default()
                         },
                     )
@@ -918,7 +924,10 @@ pub async fn run_cli() -> Result<(), Box<dyn Error>> {
     }
     let args = ClientConfig::parse()?;
     let (_command_tx, command_rx) = mpsc::unbounded_channel();
-    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    // Da terminale nessuno legge gli eventi: con il ricevitore vivo si
+    // accumulerebbero in memoria per tutta la vita del processo.
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    drop(event_rx);
     run(args, command_rx, event_tx).await
 }
 
@@ -1612,11 +1621,7 @@ impl Node {
                 });
             }
             FileTarget::AllPeers => {
-                log::info!(
-                    "offerta file: {} ({} chunk)",
-                    manifest.filename,
-                    manifest.chunks.len()
-                );
+                log::info!("offerta file ({} chunk)", manifest.chunks.len());
                 for peer in peers.iter() {
                     record(history, peer, "out", "file", &manifest.filename);
                     if let Some(request_id) = send_event(
@@ -2481,12 +2486,6 @@ impl Node {
                     nudge_limits.remove(&peer_id);
                     incoming_nudge_limits.remove(&peer_id);
                     if was_application_peer {
-                        log::info!(
-                            "offline: {} ({cause:?})",
-                            peer_names
-                                .get(&peer_id)
-                                .map_or_else(|| peer_id.to_string(), Clone::clone)
-                        );
                         log::info!("offline: {peer_id} ({cause:?})");
                         // Un contatto va offline solo quando cade l'ultimo dei
                         // suoi dispositivi.
@@ -2848,15 +2847,15 @@ impl Node {
                 new,
                 ..
             })) => {
-                log::info!("raggiungibilità: {new:?}");
                 log::info!("raggiungibilità (autonat): {new:?}");
             }
             SwarmEvent::Behaviour(BehaviourEvent::RelayClient(event)) => {
-                log::info!("relay client: {event:?}");
-                log::info!("relay client: {event:?}");
+                log::debug!("relay client: {event:?}");
             }
             SwarmEvent::Behaviour(BehaviourEvent::RelayServer(event)) => {
-                log::info!("relay server: {event:?}");
+                // Chi prenota e chi si collega a chi sono metadati degli
+                // utenti: il relay non li scrive nei log.
+                log::debug!("relay server: {event:?}");
             }
             SwarmEvent::Behaviour(BehaviourEvent::Dcutr(event)) => {
                 log::info!("hole punching: {event:?}");
@@ -3690,11 +3689,7 @@ impl Node {
                         ProtocolResponse::MissingChunks(indices) => {
                             match validate_missing_chunks(indices, pending.manifest.chunks.len()) {
                                 Ok(remaining) => {
-                                    log::info!(
-                                        "invio {}: {} chunk richiesti",
-                                        pending.manifest.filename,
-                                        remaining.len()
-                                    );
+                                    log::info!("invio file: {} chunk richiesti", remaining.len());
                                     let total = remaining.len();
                                     let _ = events.send(ClientEvent::AttachmentProgress {
                                         filename: pending.manifest.filename.clone(),
@@ -6677,7 +6672,7 @@ fn offered_attachment_id(event: &ChatEvent) -> Option<[u8; 32]> {
 }
 
 fn report_file_failed(events: &mpsc::UnboundedSender<ClientEvent>, filename: &str, reason: &str) {
-    log::warn!("invio file {filename} non riuscito: {reason}");
+    log::warn!("invio file non riuscito: {reason}");
     let _ = events.send(ClientEvent::AttachmentFailed {
         filename: filename.to_owned(),
         reason: reason.to_owned(),
@@ -8138,7 +8133,7 @@ fn send_next_transfer_chunk(
     mut transfer: PendingTransfer,
 ) {
     let Some(index) = transfer.remaining.pop_front() else {
-        log::info!("invio completato: {}", transfer.manifest.filename);
+        log::info!("invio file completato");
         let _ = events.send(ClientEvent::AttachmentSent {
             peer_id: transfer.peer.to_string(),
             filename: transfer.manifest.filename,
@@ -8332,11 +8327,8 @@ fn already_received(history: &History, event: &ChatEvent) -> bool {
 fn receive_event(peer: PeerId, event: &ChatEvent, context: &mut Incoming<'_>) -> ProtocolResponse {
     match event {
         ChatEvent::Text(message) => {
-            log::info!(
-                "{peer}: {} [{} emoticon]",
-                message.text,
-                message.emoticons.len()
-            );
+            // Il testo non va mai nel log: il file di log è in chiaro.
+            log::info!("{peer}: messaggio ricevuto");
             record_text(context.history, &peer, "in", message);
             notify(
                 notification_allowed(context, &format!("peer:{peer}")),
@@ -8667,9 +8659,9 @@ fn receive_event(peer: PeerId, event: &ChatEvent, context: &mut Incoming<'_>) ->
                 .entry(peer)
                 .or_insert_with(|| presence.display_name.clone());
             note_announced_avatar(peer, presence.avatar, context);
+            // Mai nomi o contenuti nei log: finiscono su disco in chiaro.
             log::info!(
-                "{} è {}",
-                presence.display_name,
+                "{peer} è {}",
                 if presence.online { "online" } else { "offline" }
             );
             ProtocolResponse::Ack
@@ -10047,7 +10039,9 @@ impl ClientConfig {
             avatar: Some(data_dir.join("profile-avatar.png")),
             downloads: data_dir.join("downloads"),
             history: data_dir.join("history.db"),
-            notifications: true,
+            // Le notifiche le mostra la UI, che rispetta le preferenze di
+            // privacy (niente mittente né testo di default).
+            notifications: false,
             read_stdin: false,
             session_rekey_interval: SESSION_REKEY_INTERVAL,
             name,

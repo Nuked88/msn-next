@@ -3,7 +3,9 @@
 # - permesso REQUEST_INSTALL_PACKAGES, per aprire l'installer di sistema
 #   sull'APK di aggiornamento scaricato dall'app;
 # - cache-path nel FileProvider del template, perché l'APK scaricato sta
-#   nella cache dell'app.
+#   nella cache dell'app;
+# - niente backup: l'identità e la cronologia non devono finire nel backup
+#   automatico di Google né nei trasferimenti tra dispositivi.
 # Idempotente: si può rilanciare dopo ogni `android init`.
 # Uso: scripts/patch-android-project.sh [apps/desktop/src-tauri/gen/android]
 set -euo pipefail
@@ -13,6 +15,7 @@ PROJECT="${1:-$ROOT_DIR/apps/desktop/src-tauri/gen/android}"
 MAIN="$PROJECT/app/src/main"
 MANIFEST="$MAIN/AndroidManifest.xml"
 PATHS="$MAIN/res/xml/file_paths.xml"
+EXTRACTION="$MAIN/res/xml/data_extraction_rules.xml"
 
 if [[ ! -f "$MANIFEST" ]]; then
   echo "AndroidManifest.xml non trovato in $MAIN (lancia prima 'tauri android init')" >&2
@@ -43,5 +46,35 @@ XML
 elif ! grep -q '<cache-path' "$PATHS"; then
   perl -0pi -e 's|</paths>|    <cache-path name="msnnext_cache" path="." />\n</paths>|' "$PATHS"
 fi
+
+# Backup disattivato: allowBackup copre Android <= 11, le regole di estrazione
+# coprono backup cloud e trasferimento tra dispositivi da Android 12.
+if ! grep -q 'android:allowBackup' "$MANIFEST"; then
+  perl -0pi -e 's|<application\b|<application\n        android:allowBackup="false"\n        android:fullBackupContent="false"\n        android:dataExtractionRules="\@xml/data_extraction_rules"|' "$MANIFEST"
+  grep -q 'android:allowBackup="false"' "$MANIFEST" || {
+    echo "Impossibile disattivare il backup in $MANIFEST" >&2
+    exit 1
+  }
+fi
+mkdir -p "$(dirname "$EXTRACTION")"
+cat > "$EXTRACTION" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </device-transfer>
+</data-extraction-rules>
+XML
 
 echo "Progetto Android pronto per gli aggiornamenti APK: $PROJECT"

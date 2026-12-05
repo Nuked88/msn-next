@@ -1331,7 +1331,28 @@ fn account_logout(app: AppHandle, state: State<'_, NodeState>) -> Result<(), Str
         .app_data_dir()
         .map_err(|error| error.to_string())?;
     erase_account_data(&data_dir)?;
+    if let Ok(log_dir) = app.path().app_log_dir() {
+        erase_logs(&log_dir);
+    }
     delete_identity_secret(&data_dir)
+}
+
+/// Svuota i file di log: contengono Peer ID e indirizzi dell'account appena
+/// chiuso. Il file aperto dal logger non si può cancellare su Windows, quindi
+/// si tronca.
+fn erase_logs(log_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(log_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path);
+        }
+    }
 }
 
 /// File e cartelle dell'account dentro la cartella dati dell'app. Restano solo
