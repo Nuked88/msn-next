@@ -120,7 +120,19 @@ impl History {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        // Il file intero è cifrato (SQLCipher): contatti, orari e tutto il
+        // resto non si leggono senza la chiave dell'identità. Un database
+        // delle versioni precedenti viene convertito al primo avvio.
+        if is_plaintext_database(path) {
+            encrypt_plaintext_database(path, &key)?;
+        }
         let connection = Connection::open(path)?;
+        apply_database_key(&connection, &key)?;
+        connection
+            .query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(|_| "cronologia non decifrabile con questa identità")?;
         // Le righe cancellate vengono azzerate su disco, non solo scollegate.
         connection.pragma_update(None, "secure_delete", true)?;
         connection.execute_batch(
@@ -1411,7 +1423,13 @@ pub fn rekey_database(
     if old_key == new_key || !path.exists() {
         return Ok(());
     }
+    // Un database non ancora convertito resta in chiaro qui: lo cifra
+    // `History::open` con la chiave nuova.
+    let encrypted = !is_plaintext_database(path);
     let mut connection = Connection::open(path)?;
+    if encrypted {
+        apply_database_key(&connection, &old_key)?;
+    }
     let transaction = connection.transaction()?;
     let old_cipher = XChaCha20Poly1305::new((&old_key).into());
     let new_cipher = XChaCha20Poly1305::new((&new_key).into());
@@ -1460,12 +1478,148 @@ pub fn rekey_database(
         }
     }
     transaction.commit()?;
+    if encrypted {
+        connection.execute_batch(&format!(
+            "PRAGMA rekey = {};",
+            database_key(&new_key).as_str()
+        ))?;
+    }
+    Ok(())
+}
+
+const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
+
+/// `true` se il file è un database SQLite non cifrato (versioni precedenti).
+fn is_plaintext_database(path: &Path) -> bool {
+    let mut header = [0u8; 16];
+    fs::File::open(path)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header))
+        .is_ok_and(|_| header == SQLITE_HEADER)
+}
+
+/// La chiave di SQLCipher come letterale `"x'…'"`: chiave grezza, niente
+/// derivazione da password (la nostra è già una chiave a 256 bit).
+fn database_key(key: &[u8; 32]) -> zeroize::Zeroizing<String> {
+    let derived = zeroize::Zeroizing::new(blake3::derive_key("msnnext history database v1", key));
+    let mut literal = zeroize::Zeroizing::new(String::with_capacity(70));
+    literal.push_str("\"x'");
+    for byte in derived.iter() {
+        literal.push_str(&format!("{byte:02x}"));
+    }
+    literal.push_str("'\"");
+    literal
+}
+
+fn apply_database_key(connection: &Connection, key: &[u8; 32]) -> Result<(), Box<dyn Error>> {
+    connection.execute_batch(&format!("PRAGMA key = {};", database_key(key).as_str()))?;
+    Ok(())
+}
+
+/// Converte un database in chiaro in uno cifrato. La copia cifrata nasce
+/// accanto all'originale e lo sostituisce con una rename solo dopo essere
+/// stata riaperta e controllata: un'interruzione lascia il file di prima.
+fn encrypt_plaintext_database(path: &Path, key: &[u8; 32]) -> Result<(), Box<dyn Error>> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".encrypting");
+    let temporary = std::path::PathBuf::from(temporary);
+    fs::remove_file(&temporary).ok();
+    let count = |connection: &Connection| {
+        connection.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    };
+    let objects = {
+        let plain = Connection::open(path)?;
+        let objects = count(&plain)?;
+        plain.execute(
+            &format!(
+                "ATTACH DATABASE ?1 AS encrypted KEY {}",
+                database_key(key).as_str()
+            ),
+            [temporary.to_string_lossy().as_ref()],
+        )?;
+        plain.query_row("SELECT sqlcipher_export('encrypted')", [], |_| Ok(()))?;
+        plain.execute_batch("DETACH DATABASE encrypted;")?;
+        objects
+    };
+    {
+        let check = Connection::open(&temporary)?;
+        apply_database_key(&check, key)?;
+        if count(&check)? != objects {
+            return Err("conversione della cronologia non riuscita".into());
+        }
+    }
+    fs::rename(&temporary, path)?;
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut leftover = path.as_os_str().to_owned();
+        leftover.push(suffix);
+        fs::remove_file(leftover).ok();
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit A3: il database delle versioni precedenti (in chiaro, con
+    /// contatti e orari leggibili) viene cifrato per intero al primo avvio.
+    #[test]
+    fn plaintext_database_is_encrypted_on_first_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "msnnext-history-migrate-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.db");
+        let peer = "12D3KooWPlaintextPeerOfAnOlderVersion";
+        {
+            // Senza chiave SQLCipher scrive un normale file SQLite.
+            let plain = Connection::open(&path).unwrap();
+            plain
+                .execute_batch(
+                    "CREATE TABLE contacts (
+                        peer TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        link TEXT NOT NULL,
+                        added_at_ms INTEGER NOT NULL
+                    );",
+                )
+                .unwrap();
+            plain
+                .execute(
+                    "INSERT INTO contacts VALUES (?1, 'Vecchio Amico', 'msnnext://x', 1)",
+                    [peer],
+                )
+                .unwrap();
+        }
+        let contains = |needle: &str| {
+            let raw = fs::read(&path).unwrap();
+            raw.windows(needle.len())
+                .any(|part| part == needle.as_bytes())
+        };
+        assert!(is_plaintext_database(&path) && contains(peer));
+
+        let history = History::open(&path, [5; 32]).unwrap();
+        let contacts = history.contacts().unwrap();
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(
+            (contacts[0].peer.as_str(), contacts[0].name.as_str()),
+            (peer, "Vecchio Amico")
+        );
+        history.record(peer, "in", "text", "ciao", 42).unwrap();
+        drop(history);
+        assert!(!is_plaintext_database(&path));
+        assert!(!contains(peer) && !contains("Vecchio Amico") && !contains("contacts"));
+        assert!(!dir.join("history.db.encrypting").exists());
+
+        // Con un'altra identità non si apre; con quella giusta sì.
+        assert!(History::open(&path, [6; 32]).is_err());
+        let history = History::open(&path, [5; 32]).unwrap();
+        assert_eq!(history.conversation(peer, 10).unwrap().len(), 1);
+        fs::remove_dir_all(dir).ok();
+    }
 
     #[test]
     fn history_round_trips_without_plaintext_on_disk() {

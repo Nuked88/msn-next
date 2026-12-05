@@ -141,6 +141,13 @@ const MAX_ACCOUNT_HISTORY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ACCOUNT_BACKUP_BYTES: u64 = 256 * 1024 * 1024;
 const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 
+/// history.db è cifrato per intero (SQLCipher, pagine da 4096 byte, nessuna
+/// intestazione riconoscibile); i backup delle versioni precedenti contengono
+/// invece un normale file SQLite, che il core converte alla prima apertura.
+fn looks_like_history(bytes: &[u8]) -> bool {
+    bytes.starts_with(SQLITE_HEADER) || (!bytes.is_empty() && bytes.len() % 4096 == 0)
+}
+
 #[derive(Clone, Default)]
 struct NodeState {
     commands: Arc<Mutex<Option<RunningNode>>>,
@@ -602,7 +609,7 @@ fn read_backup_history(data_dir: &Path) -> Result<Option<String>, String> {
         return Err("history is too large for the account backup".into());
     }
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    if !bytes.starts_with(SQLITE_HEADER) {
+    if !looks_like_history(&bytes) {
         return Err("invalid history database".into());
     }
     Ok(Some(BASE64.encode(bytes)))
@@ -612,7 +619,7 @@ fn decode_backup_history(encoded: &str) -> Result<Vec<u8>, String> {
     let bytes = BASE64
         .decode(encoded)
         .map_err(|_| "invalid history in backup".to_owned())?;
-    if bytes.len() as u64 > MAX_ACCOUNT_HISTORY_BYTES || !bytes.starts_with(SQLITE_HEADER) {
+    if bytes.len() as u64 > MAX_ACCOUNT_HISTORY_BYTES || !looks_like_history(&bytes) {
         return Err("invalid history in backup".into());
     }
     Ok(bytes)
