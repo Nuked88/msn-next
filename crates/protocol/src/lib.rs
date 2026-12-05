@@ -123,32 +123,41 @@ pub struct PresenceUpdate {
     pub avatar: Option<[u8; 32]>,
 }
 
-/// Firma ibrida (classica + post-quantum) con cui l'identità di account
-/// certifica un proprio dispositivo. Il payload firmato include il peer id del
-/// dispositivo: una prova rubata non è riutilizzabile da un altro peer.
+/// Prova di appartenenza a un account, presentata ai contatti: la chiave
+/// principale dell'account (nata dal codice di recupero dell'utente, non sta
+/// su nessun dispositivo), la catena di certificati fino al dispositivo che
+/// si presenta e le revoche firmate dalla chiave principale. L'id
+/// dell'account è l'hash delle due chiavi pubbliche principali.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountProof {
     pub classic_public_key: Vec<u8>,
     pub ml_dsa_public_key: Vec<u8>,
-    pub classic_signature: Vec<u8>,
-    pub ml_dsa_signature: Vec<u8>,
-    /// Avvisi di rotazione: l'account che i contatti conoscevano dichiara che
-    /// questo è il suo successore e quali dispositivi ha revocato. `default`:
-    /// i client precedenti non li inviano e ignorano il campo.
-    #[serde(default)]
-    pub rotations: Vec<AccountRotation>,
+    pub chain: Vec<DeviceCert>,
+    pub revocations: RevocationList,
 }
 
-/// Firmato dall'identità dell'account RITIRATO (chiavi pubbliche qui dentro):
-/// certifica l'id dell'account che lo sostituisce e i dispositivi revocati.
+/// Certificato di un dispositivo. Il primo di una catena è firmato dalla
+/// chiave principale dell'account, i successivi dal dispositivo che precede
+/// (quello che ha collegato il nuovo).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AccountRotation {
-    pub classic_public_key: Vec<u8>,
+pub struct DeviceCert {
+    pub device: String,
     pub ml_dsa_public_key: Vec<u8>,
+    pub issued_at_ms: u64,
     pub classic_signature: Vec<u8>,
     pub ml_dsa_signature: Vec<u8>,
-    /// Peer id dei dispositivi revocati.
+}
+
+/// Revoche firmate dalla chiave principale. Vale la lista con `version` più
+/// alta. Un certificato emesso prima di `not_before_ms` non vale più: serve a
+/// escludere in blocco i dispositivi precedenti quando si recupera l'account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevocationList {
+    pub version: u64,
     pub revoked: Vec<String>,
+    pub not_before_ms: u64,
+    pub classic_signature: Vec<u8>,
+    pub ml_dsa_signature: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

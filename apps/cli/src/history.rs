@@ -199,6 +199,14 @@ impl History {
             peer TEXT PRIMARY KEY,
             ml_dsa_public_key BLOB NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS account_root (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            root BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS account_revocations (
+            account TEXT PRIMARY KEY,
+            list BLOB NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS outbox (
             id INTEGER PRIMARY KEY,
             entry BLOB NOT NULL
@@ -607,6 +615,63 @@ impl History {
         Ok(moved)
     }
 
+    /// Stato pubblico del proprio account (chiavi principali, certificati,
+    /// revoche): l'intero database è già cifrato.
+    pub fn account_root(&self) -> Result<Option<crate::devices::AccountRoot>, Box<dyn Error>> {
+        let bytes = self
+            .connection
+            .query_row("SELECT root FROM account_root WHERE id = 1", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .optional()?;
+        Ok(bytes.and_then(|bytes| cbor4ii::serde::from_slice(&bytes).ok()))
+    }
+
+    pub fn save_account_root(
+        &self,
+        root: &crate::devices::AccountRoot,
+    ) -> Result<(), Box<dyn Error>> {
+        self.connection.execute(
+            "INSERT INTO account_root (id, root) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET root = excluded.root",
+            [cbor4ii::serde::to_vec(Vec::new(), root)?],
+        )?;
+        Ok(())
+    }
+
+    /// Revoche più recenti viste per gli account dei contatti.
+    pub fn account_revocations(
+        &self,
+    ) -> Result<Vec<(String, msnnext_protocol::RevocationList)>, Box<dyn Error>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT account, list FROM account_revocations")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut lists = Vec::new();
+        for row in rows {
+            let (account, bytes) = row?;
+            if let Ok(list) = cbor4ii::serde::from_slice(&bytes) {
+                lists.push((account, list));
+            }
+        }
+        Ok(lists)
+    }
+
+    pub fn save_account_revocations(
+        &self,
+        account: &str,
+        list: &msnnext_protocol::RevocationList,
+    ) -> Result<(), Box<dyn Error>> {
+        self.connection.execute(
+            "INSERT INTO account_revocations (account, list) VALUES (?1, ?2)
+             ON CONFLICT(account) DO UPDATE SET list = excluded.list",
+            rusqlite::params![account, cbor4ii::serde::to_vec(Vec::new(), list)?],
+        )?;
+        Ok(())
+    }
+
     pub fn allow_contact(&self, peer: &str) -> Result<(), Box<dyn Error>> {
         self.connection
             .execute("DELETE FROM ignored_contacts WHERE peer = ?1", [peer])?;
@@ -765,25 +830,6 @@ impl History {
             params![key_id.as_slice(), self.seal(key)?],
         )?;
         Ok(())
-    }
-
-    /// Le ultime chiavi di account ritirate, dalla più recente: servono a
-    /// firmare gli avvisi di rotazione per i contatti.
-    pub fn recent_retired_account_keys(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<[u8; 32]>, Box<dyn Error>> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT account_key FROM retired_account_keys ORDER BY rowid DESC LIMIT ?1")?;
-        let rows = statement.query_map([limit as u64], |row| row.get::<_, Vec<u8>>(0))?;
-        let mut keys = Vec::new();
-        for row in rows {
-            if let Ok(key) = self.unseal(&row?) {
-                keys.extend(<[u8; 32]>::try_from(key));
-            }
-        }
-        Ok(keys)
     }
 
     pub fn retired_account_key(

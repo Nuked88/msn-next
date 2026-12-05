@@ -238,12 +238,16 @@ pub struct ImageJob(Arc<AtomicUsize>);
 
 impl ImageJobs {
     pub fn try_start(&self) -> Option<ImageJob> {
-        self.0
+        // `fetch_update` è deprecato dalle toolchain recenti in favore di
+        // `try_update`, che però manca in quelle appena precedenti.
+        #[allow(deprecated)]
+        let started = self
+            .0
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
                 (running < MAX_IMAGE_JOBS).then_some(running + 1)
             })
-            .ok()
-            .map(|_| ImageJob(self.0.clone()))
+            .ok();
+        started.map(|_| ImageJob(self.0.clone()))
     }
 }
 

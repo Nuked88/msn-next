@@ -1300,25 +1300,33 @@ fn node_request_device_link(state: State<'_, NodeState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn node_revoke_device(state: State<'_, NodeState>, peer_id: String) -> Result<(), String> {
+fn node_revoke_device(
+    state: State<'_, NodeState>,
+    peer_id: String,
+    recovery_code: String,
+) -> Result<(), String> {
     send_command(
         &state,
         ClientCommand::RevokeDevice {
             peer: parse_peer(&peer_id)?,
+            recovery_code,
         },
     )
 }
 
 #[tauri::command]
-fn node_answer_account_rotation(
-    state: State<'_, NodeState>,
-    request_id: u64,
-    accept: bool,
-) -> Result<(), String> {
-    send_command(
-        &state,
-        ClientCommand::AnswerAccountRotation { request_id, accept },
-    )
+fn node_create_recovery_code(state: State<'_, NodeState>) -> Result<(), String> {
+    send_command(&state, ClientCommand::CreateRecoveryCode)
+}
+
+#[tauri::command]
+fn node_recover_account(state: State<'_, NodeState>, code: String) -> Result<(), String> {
+    send_command(&state, ClientCommand::RecoverAccount { code })
+}
+
+#[tauri::command]
+fn node_request_account_security(state: State<'_, NodeState>) -> Result<(), String> {
+    send_command(&state, ClientCommand::RequestAccountSecurity)
 }
 
 #[tauri::command]
@@ -1959,7 +1967,9 @@ pub fn run() {
             device_link_preview,
             account_logout,
             node_revoke_device,
-            node_answer_account_rotation,
+            node_create_recovery_code,
+            node_recover_account,
+            node_request_account_security,
             scan_contact_qr,
             save_contact_qr,
             profile_load,

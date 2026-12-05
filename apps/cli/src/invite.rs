@@ -39,7 +39,7 @@ const WORD_COUNT: usize = 3;
 const NAMEPLATES: u32 = 10_000;
 const WORDS: &str = include_str!("invite_words_it.txt");
 
-fn words() -> &'static [&'static str] {
+pub(crate) fn words() -> &'static [&'static str] {
     static LIST: OnceLock<Vec<&'static str>> = OnceLock::new();
     LIST.get_or_init(|| {
         WORDS
@@ -115,7 +115,7 @@ impl fmt::Display for InviteCode {
     }
 }
 
-fn word_index(input: &str) -> Option<u16> {
+pub(crate) fn word_index(input: &str) -> Option<u16> {
     let input = input.to_ascii_lowercase();
     if input.len() < 4 {
         return None;

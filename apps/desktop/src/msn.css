@@ -4073,6 +4073,10 @@ span.draft-emoticon { width: auto; font-size: 1.2em; }
   color: var(--danger);
   background: color-mix(in srgb, var(--danger) 8%, var(--surface));
 }
+.recovery-code { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 12px 0; user-select: text; }
+.recovery-code > span { display: flex; align-items: baseline; gap: 6px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; font-family: ui-monospace, monospace; font-size: 0.8rem; }
+.recovery-code > span > small { color: var(--muted); font-size: 0.65rem; min-width: 1.2em; text-align: right; }
+.recovery-code-input { width: 100%; box-sizing: border-box; margin: 12px 0 0; padding: 8px; border: 1px solid var(--line-strong); border-radius: 6px; background: transparent; color: inherit; font-family: ui-monospace, monospace; font-size: 0.8rem; resize: none; }
 .confirm-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 .confirm-actions > button { height: var(--control-h); min-height: 0; margin: 0; padding: 0 16px; font-size: 0.75rem; }
 

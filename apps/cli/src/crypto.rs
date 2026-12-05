@@ -10,7 +10,6 @@ use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
 };
 use libp2p::{identity::ed25519, PeerId};
-use msnnext_protocol::{AccountProof, AccountRotation};
 use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -70,135 +69,30 @@ impl AccountIdentity {
         Ok(Self { classic, ml_dsa })
     }
 
-    /// Identificatore stabile dell'account: hash delle due chiavi pubbliche.
-    pub(crate) fn id(&self) -> String {
-        account_id(&self.classic.public().to_bytes(), self.ml_dsa.public_key())
+    pub(crate) fn public_keys(&self) -> (Vec<u8>, Vec<u8>) {
+        (
+            self.classic.public().to_bytes().to_vec(),
+            self.ml_dsa.public_key().to_vec(),
+        )
     }
 
-    pub(crate) fn proof(&self, device: PeerId) -> Result<AccountProof, Box<dyn Error>> {
-        let classic_public_key = self.classic.public().to_bytes().to_vec();
-        let ml_dsa_public_key = self.ml_dsa.public_key().to_vec();
-        let payload = account_proof_payload(&classic_public_key, &ml_dsa_public_key, device);
-        Ok(AccountProof {
-            classic_signature: self.classic.sign(&payload),
-            ml_dsa_signature: self.ml_dsa.sign(&payload)?,
-            classic_public_key,
-            ml_dsa_public_key,
-            rotations: Vec::new(),
-        })
-    }
-
-    /// Avviso di rotazione firmato da QUESTA identità (quella ritirata):
-    /// indica l'account `successor` e i dispositivi revocati.
-    pub(crate) fn rotation(
-        &self,
-        successor: &str,
-        revoked: Vec<String>,
-    ) -> Result<AccountRotation, Box<dyn Error>> {
-        let classic_public_key = self.classic.public().to_bytes().to_vec();
-        let ml_dsa_public_key = self.ml_dsa.public_key().to_vec();
-        let payload =
-            account_rotation_payload(&classic_public_key, &ml_dsa_public_key, successor, &revoked);
-        Ok(AccountRotation {
-            classic_signature: self.classic.sign(&payload),
-            ml_dsa_signature: self.ml_dsa.sign(&payload)?,
-            classic_public_key,
-            ml_dsa_public_key,
-            revoked,
-        })
+    /// Firma ibrida (Ed25519 + ML-DSA) di `payload`.
+    pub(crate) fn sign_both(&self, payload: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Box<dyn Error>> {
+        Ok((self.classic.sign(payload), self.ml_dsa.sign(payload)?))
     }
 }
 
-/// Verifica che `rotation` indichi proprio `successor` e restituisce l'id
-/// dell'account ritirato che l'ha firmata.
-pub(crate) fn verify_account_rotation(
-    rotation: &AccountRotation,
-    successor: &str,
-) -> Option<String> {
-    if rotation.revoked.len() > MAX_ROTATION_REVOKED
-        || rotation.revoked.iter().any(|peer| peer.len() > 128)
-    {
-        return None;
-    }
-    let payload = account_rotation_payload(
-        &rotation.classic_public_key,
-        &rotation.ml_dsa_public_key,
-        successor,
-        &rotation.revoked,
-    );
-    let classic = ed25519::PublicKey::try_from_bytes(&rotation.classic_public_key).ok()?;
-    if !classic.verify(&payload, &rotation.classic_signature) {
-        return None;
-    }
-    if !MlDsaIdentity::verify(
-        &rotation.ml_dsa_public_key,
-        &payload,
-        &rotation.ml_dsa_signature,
-    ) {
-        return None;
-    }
-    Some(account_id(
-        &rotation.classic_public_key,
-        &rotation.ml_dsa_public_key,
-    ))
-}
-
-/// Dispositivi revocati elencati in un avviso di rotazione, al massimo.
-pub(crate) const MAX_ROTATION_REVOKED: usize = 32;
-
-fn account_rotation_payload(
-    classic: &[u8],
-    ml_dsa: &[u8],
-    successor: &str,
-    revoked: &[String],
-) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(classic.len() + ml_dsa.len() + 256);
-    payload.extend_from_slice(b"msnnext account rotation v1");
-    payload.extend_from_slice(classic);
-    payload.extend_from_slice(ml_dsa);
-    payload.extend_from_slice(&(successor.len() as u32).to_be_bytes());
-    payload.extend_from_slice(successor.as_bytes());
-    for peer in revoked {
-        payload.extend_from_slice(&(peer.len() as u32).to_be_bytes());
-        payload.extend_from_slice(peer.as_bytes());
-    }
-    payload
-}
-
-/// Verifica che `proof` certifichi proprio `device` e restituisce l'id
-/// dell'account. Il peer id firmato impedisce di riusare la prova di un altro
-/// dispositivo: chi la rigioca da un peer diverso fallisce la verifica.
-pub(crate) fn verify_account_proof(proof: &AccountProof, device: PeerId) -> Option<String> {
-    let payload =
-        account_proof_payload(&proof.classic_public_key, &proof.ml_dsa_public_key, device);
-    let classic = ed25519::PublicKey::try_from_bytes(&proof.classic_public_key).ok()?;
-    if !classic.verify(&payload, &proof.classic_signature) {
-        return None;
-    }
-    if !MlDsaIdentity::verify(&proof.ml_dsa_public_key, &payload, &proof.ml_dsa_signature) {
-        return None;
-    }
-    Some(account_id(
-        &proof.classic_public_key,
-        &proof.ml_dsa_public_key,
-    ))
-}
-
-fn account_proof_payload(classic: &[u8], ml_dsa: &[u8], device: PeerId) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(classic.len() + ml_dsa.len() + 64);
-    payload.extend_from_slice(b"msnnext account device v1");
-    payload.extend_from_slice(classic);
-    payload.extend_from_slice(ml_dsa);
-    payload.extend_from_slice(&device.to_bytes());
-    payload
-}
-
-fn account_id(classic: &[u8], ml_dsa: &[u8]) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"msnnext account id v1");
-    hasher.update(classic);
-    hasher.update(ml_dsa);
-    hasher.finalize().to_hex().to_string()
+/// Verifica una firma ibrida: devono valere entrambe.
+pub(crate) fn verify_both(
+    classic_public_key: &[u8],
+    ml_dsa_public_key: &[u8],
+    payload: &[u8],
+    classic_signature: &[u8],
+    ml_dsa_signature: &[u8],
+) -> bool {
+    ed25519::PublicKey::try_from_bytes(classic_public_key)
+        .is_ok_and(|key| key.verify(payload, classic_signature))
+        && MlDsaIdentity::verify(ml_dsa_public_key, payload, ml_dsa_signature)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -776,34 +670,7 @@ fn derive_session_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn account_proof_binds_the_device_peer() {
-        let account = AccountIdentity::from_account_key(&[3; 32]).unwrap();
-        let device = PeerId::from(libp2p::identity::Keypair::generate_ed25519().public());
-        let other = PeerId::from(libp2p::identity::Keypair::generate_ed25519().public());
-        let proof = account.proof(device).unwrap();
-
-        assert_eq!(verify_account_proof(&proof, device), Some(account.id()));
-        // Prova rigiocata da un altro peer: rifiutata.
-        assert!(verify_account_proof(&proof, other).is_none());
-        // Stessa chiave di account su un altro dispositivo: stesso id.
-        let second = AccountIdentity::from_account_key(&[3; 32]).unwrap();
-        assert_eq!(second.id(), account.id());
-        assert_ne!(
-            AccountIdentity::from_account_key(&[4; 32]).unwrap().id(),
-            account.id()
-        );
-
-        let mut tampered = proof.clone();
-        tampered.classic_signature[0] ^= 1;
-        assert!(verify_account_proof(&tampered, device).is_none());
-        let mut tampered = proof;
-        tampered.ml_dsa_signature[0] ^= 1;
-        assert!(verify_account_proof(&tampered, device).is_none());
-    }
-
-    use libp2p::{identity::Keypair, PeerId};
+    use libp2p::identity::Keypair;
 
     #[test]
     fn ml_dsa_identity_signatures_reject_tampering() {

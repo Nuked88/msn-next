@@ -189,7 +189,8 @@
     | { type: 'deviceLink'; link: string; qrLink: string; expiresAtMs: number }
     | { type: 'devicesUpdated'; devices: LinkedDevice[] }
     | { type: 'deviceSynchronized'; peerId: string; applied: number; paired: boolean }
-    | { type: 'accountRotationRequested'; requestId: number; fromPeerId: string; fromName: string; revoked: string[] }
+    | { type: 'recoveryCodeCreated'; code: string }
+    | { type: 'accountSecurity'; hasRecoveryCode: boolean; certified: boolean }
     | { type: 'deviceRevoked'; peerId: string }
     | { type: 'attachmentReceived'; peerId: string; id: string; filename: string; mime: string }
     | { type: 'groupAttachmentReceived'; groupId: string; id: string; filename: string; mime: string }
@@ -424,9 +425,16 @@
     warning?: string
     confirmLabel: string
     danger?: boolean
+    // Mostra un codice (di recupero) da copiare: una sola azione, niente Annulla.
+    showCode?: string
+    // Chiede di digitare il codice di recupero: finisce in `confirmCode`.
+    askCode?: boolean
     resolve: (accepted: boolean) => void
   }
   let confirmRequest: ConfirmRequest | null = null
+  let confirmCode = ''
+  let hasRecoveryCode = false
+  let deviceCertified = false
   let loggingOut = false
   let linkedDevices: LinkedDevice[] = []
   let securityIntroOpen = typeof localStorage !== 'undefined'
@@ -914,6 +922,7 @@
   // dei dialog, e funziona anche dove la webview non mostra quella nativa.
   function askConfirm(request: Omit<ConfirmRequest, 'resolve'>): Promise<boolean> {
     confirmRequest?.resolve(false)
+    confirmCode = ''
     return new Promise((resolve) => {
       confirmRequest = { ...request, resolve }
     })
@@ -1000,6 +1009,7 @@
       displayName = event.displayName
       running = true
       setupOpen = false
+      void invoke('node_request_account_security').catch(() => {})
       if (pendingContactLink) void addContactFromLink()
       if (effectsSounds) sounds.signIn()
       void applyAutoAccept()
@@ -1124,15 +1134,20 @@
       linkedDevices = event.devices
       return
     }
-    if (event.type === 'accountRotationRequested') {
-      // Chi rifiuta tratta come compromesso il dispositivo che ha chiesto la revoca.
-      const { requestId, fromName, revoked } = event
+    if (event.type === 'accountSecurity') {
+      hasRecoveryCode = event.hasRecoveryCode
+      deviceCertified = event.certified
+      return
+    }
+    if (event.type === 'recoveryCodeCreated') {
+      // Il codice esiste solo qui, per il tempo di questa finestra.
       void askConfirm({
-        title: $t('devices.rotation.title'),
-        body: $t('devices.rotation.prompt', { from: fromName, revoked: revoked.join(', ') }),
-        confirmLabel: $t('devices.rotation.accept'),
-      }).then((accept) => invoke('node_answer_account_rotation', { requestId, accept }))
-        .catch((error) => showToast(String(error)))
+        title: $t('recovery.created.title'),
+        body: $t('recovery.created.body'),
+        warning: $t('recovery.created.warning'),
+        showCode: event.code,
+        confirmLabel: $t('recovery.created.done'),
+      })
       return
     }
     if (event.type === 'deviceRevoked') {
@@ -1511,13 +1526,47 @@
   }
 
   async function revokeDevice(device: LinkedDevice) {
+    if (!hasRecoveryCode) {
+      showToast($t('recovery.needed'))
+      return
+    }
     if (!await askConfirm({
       title: $t('settings.devices.revokeTitle'),
       body: $t('settings.devices.revokeConfirm', { name: device.name }),
       confirmLabel: $t('settings.devices.revoke'),
       danger: true,
+      askCode: true,
     })) return
-    await invoke('node_revoke_device', { peerId: device.peerId }).catch((error) => showToast(String(error)))
+    const recoveryCode = confirmCode
+    confirmCode = ''
+    await invoke('node_revoke_device', { peerId: device.peerId, recoveryCode }).catch((error) => showToast(String(error)))
+  }
+
+  async function createRecoveryCode() {
+    if (!await askConfirm({
+      title: $t('recovery.create.title'),
+      body: $t('recovery.create.body'),
+      confirmLabel: $t('recovery.create.confirm'),
+    })) return
+    await invoke('node_create_recovery_code').catch((error) => showToast(String(error)))
+  }
+
+  async function recoverAccount() {
+    if (!await askConfirm({
+      title: $t('recovery.recover.title'),
+      body: $t('recovery.recover.body'),
+      confirmLabel: $t('recovery.recover.confirm'),
+      danger: true,
+      askCode: true,
+    })) return
+    const code = confirmCode
+    confirmCode = ''
+    await invoke('node_recover_account', { code }).catch((error) => showToast(String(error)))
+  }
+
+  async function copyRecoveryCode(code: string) {
+    await navigator.clipboard.writeText(code).catch(() => {})
+    showToast($t('recovery.copied'))
   }
 
   function deviceStatus(device: LinkedDevice) {
@@ -2180,6 +2229,11 @@
   async function shareDevicePairing() {
     if (!running) {
       showToast($t('toast.goOnlineLinkDevice'))
+      return
+    }
+    if (!hasRecoveryCode) {
+      // Senza chiave principale non si certifica nessun dispositivo.
+      await createRecoveryCode()
       return
     }
     devicePairingMode = 'share'
@@ -3232,6 +3286,13 @@
                 <button class="secondary-button" disabled={!running} onclick={shareDevicePairing}><QrCode size={14} /> {$t('settings.devices.showCode')}</button>
                 <button class="secondary-button" disabled={!running} onclick={() => joinDevicePairing()}><Link2 size={14} /> {$t('settings.devices.useCode')}</button>
               </div>
+              <div class="settings-subsection">
+                <div class="settings-subsection-heading"><span><strong>{$t('recovery.title')}</strong><small>{hasRecoveryCode ? (deviceCertified ? $t('recovery.active') : $t('recovery.revokedHere')) : $t('recovery.missing')}</small></span><ShieldCheck size={18} /></div>
+                <div class="settings-action-row">
+                  {#if !hasRecoveryCode}<button class="secondary-button" disabled={!running} onclick={createRecoveryCode}><ShieldCheck size={14} /> {$t('recovery.create.confirm')}</button>{/if}
+                  <button class="secondary-button" disabled={!running} onclick={recoverAccount}><Link2 size={14} /> {$t('recovery.recover.action')}</button>
+                </div>
+              </div>
             </section>
           {:else if settingsSection === 'data'}
             <section class="settings-panel" aria-labelledby="data-panel-title">
@@ -3447,10 +3508,20 @@
         <div><h2 id="confirm-title">{request.title}</h2></div>
       </div>
       <p id="confirm-body">{request.body}</p>
+      {#if request.showCode}
+        <div class="recovery-code" aria-label={$t('recovery.title')}>{#each request.showCode.split(' ') as word, index (index)}<span><small>{index + 1}</small>{word}</span>{/each}</div>
+      {/if}
+      {#if request.askCode}
+        <textarea class="recovery-code-input" rows="2" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder={$t('recovery.placeholder')} aria-label={$t('recovery.title')} bind:value={confirmCode}></textarea>
+      {/if}
       {#if request.warning}<div class="security-caveat"><Info size={16} /><p>{request.warning}</p></div>{/if}
       <div class="confirm-actions">
-        <button class="secondary-button" onclick={() => answerConfirm(false)}>{$t('confirm.cancel')}</button>
-        <button class={request.danger ? 'danger-button' : 'primary-button'} onclick={() => answerConfirm(true)}>{request.confirmLabel}</button>
+        {#if request.showCode}
+          <button class="secondary-button" onclick={() => void copyRecoveryCode(request.showCode ?? '')}>{$t('recovery.copy')}</button>
+        {:else}
+          <button class="secondary-button" onclick={() => answerConfirm(false)}>{$t('confirm.cancel')}</button>
+        {/if}
+        <button class={request.danger ? 'danger-button' : 'primary-button'} disabled={request.askCode && confirmCode.trim().split(/\s+/).length < 12} onclick={() => answerConfirm(true)}>{request.confirmLabel}</button>
       </div>
     </div>
   </div>
