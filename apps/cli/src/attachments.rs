@@ -388,6 +388,23 @@ impl Vault {
         Ok((file, reference.manifest))
     }
 
+    /// `true` se l'allegato è un file inviato da noi (riferimento al file
+    /// originale) e non uno ricevuto nel vault.
+    pub fn sent_by_us(&self, id: &[u8; 32]) -> bool {
+        !self.target_path_for_id(id).exists()
+            && !self.completed_dir(id).exists()
+            && self.reference_path(id).exists()
+    }
+
+    /// Elimina un allegato ricevuto (parti comprese) e l'eventuale riferimento
+    /// a un file inviato. Il file originale di un invio non viene toccato.
+    pub fn remove(&self, id: &[u8; 32]) {
+        let _ = fs::remove_dir_all(self.completed_dir(id));
+        let _ = fs::remove_dir_all(self.parts_dir(id));
+        let _ = fs::remove_file(self.target_path_for_id(id));
+        let _ = fs::remove_file(self.reference_path(id));
+    }
+
     pub fn read(&self, id: &[u8; 32]) -> Result<Vec<u8>, Box<dyn Error>> {
         if let Ok(bytes) = self.read_legacy(id) {
             return Ok(bytes);

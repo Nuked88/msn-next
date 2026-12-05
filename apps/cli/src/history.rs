@@ -347,6 +347,23 @@ impl History {
         Ok(entries)
     }
 
+    /// I corpi (decifrati) degli eventi "file" di una conversazione, o di
+    /// tutte con `None`: servono a sapere quali allegati sono ancora citati.
+    pub fn attachment_bodies(&self, peer: Option<&str>) -> Result<Vec<String>, Box<dyn Error>> {
+        let mut statement = self.connection.prepare(
+            "SELECT body FROM events
+             WHERE (kind = 'file' OR kind LIKE 'group-file:%') AND (?1 IS NULL OR peer = ?1)",
+        )?;
+        let rows = statement.query_map([peer], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut bodies = Vec::new();
+        for row in rows {
+            if let Ok(body) = self.unseal(&row?) {
+                bodies.extend(String::from_utf8(body));
+            }
+        }
+        Ok(bodies)
+    }
+
     pub fn conversation(&self, peer: &str, limit: usize) -> Result<Vec<Entry>, Box<dyn Error>> {
         self.conversation_before(peer, None, limit)
     }

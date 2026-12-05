@@ -970,6 +970,10 @@ async fn run_node(
         .unwrap_or_else(|| blake3::derive_key("msnnext account root v1", &identity_bytes));
     let history_key = blake3::derive_key("msnnext local history v1", &identity_bytes);
     let attachment_key = blake3::derive_key("msnnext attachment vault v1", &identity_bytes);
+    let image_cache_key = images::CacheKey::new(blake3::derive_key(
+        "msnnext image cache v1",
+        &identity_bytes,
+    ));
     let history = History::open(&args.history, history_key)?;
     let persisted_contacts = history.contacts()?;
     let ignored_contacts = history
@@ -1103,7 +1107,7 @@ async fn run_node(
     // sessione cifrata: partono quando l'handshake si completa.
     let waiting_offers = HashMap::<PeerId, Vec<PendingOffer>>::new();
     let pending_emoticons = HashMap::<[u8; 32], Emoticon>::new();
-    let avatar_cache = images::AvatarCache::new(args.avatars.clone());
+    let avatar_cache = images::AvatarCache::new(args.avatars.clone(), image_cache_key);
     let image_jobs = images::ImageJobs::default();
     let wanted_avatars = HashMap::<PeerId, [u8; 32]>::new();
     let avatar_requests = HashSet::<PeerId>::new();
@@ -5588,6 +5592,7 @@ impl Node {
         let Node {
             triggers,
             pending_emoticons,
+            avatar_cache,
             args,
             events,
             ..
@@ -5627,6 +5632,7 @@ impl Node {
                     Ok((asset_id, metadata)) => {
                         match save_received_emoticon(
                             &args.emotes,
+                            avatar_cache.key(),
                             asset_id,
                             &metadata,
                             &trigger,
@@ -5718,6 +5724,9 @@ impl Node {
             presence_status,
             sessions,
             peer_names,
+            avatar_cache,
+            wanted_avatars,
+            attachment_receiver,
             events,
             ..
         } = self;
@@ -5746,8 +5755,10 @@ impl Node {
                 }
             }
             ClientCommand::ClearConversation { peer } => {
+                let attachments = conversation_attachments(history, &peer.to_string());
                 match history.clear_conversation(&peer.to_string()) {
                     Ok(()) => {
+                        purge_attachments(history, &attachment_receiver.vault(), attachments);
                         let _ = events.send(ClientEvent::ConversationCleared {
                             peer_id: peer.to_string(),
                         });
@@ -5760,11 +5771,18 @@ impl Node {
                 }
             }
             ClientCommand::DeleteContact { peer } => {
+                let mut attachments = conversation_attachments(history, &peer.to_string());
                 match history.delete_contact(&peer.to_string()) {
                     Ok(()) => {
+                        avatar_cache.remove(&peer.to_string());
+                        wanted_avatars.remove(&peer);
                         // Bloccare una persona blocca tutti i suoi dispositivi.
                         for device in contact_devices.forget(peer) {
+                            attachments
+                                .extend(conversation_attachments(history, &device.to_string()));
                             history.delete_contact(&device.to_string())?;
+                            avatar_cache.remove(&device.to_string());
+                            wanted_avatars.remove(&device);
                             ignored_contacts.insert(device);
                             known_contacts.remove(&device);
                             peer_names.remove(&device);
@@ -5782,6 +5800,7 @@ impl Node {
                         reconnect_at.remove(&peer);
                         reconnect_attempts.remove(&peer);
                         let _ = swarm.disconnect_peer_id(peer);
+                        purge_attachments(history, &attachment_receiver.vault(), attachments);
                         let _ = events.send(ClientEvent::ContactRemoved {
                             peer_id: peer.to_string(),
                             reason: "deleted".into(),
@@ -5887,6 +5906,7 @@ impl Node {
     fn on_group_command(&mut self, command: ClientCommand) -> Result<LoopFlow, Box<dyn Error>> {
         let Node {
             history,
+            attachment_receiver,
             local_peer_id,
             swarm,
             known_contacts,
@@ -6182,12 +6202,14 @@ impl Node {
                 });
             }
             ClientCommand::ClearGroupConversation { group_id } => {
+                let attachments = conversation_attachments(history, &group_history_key(&group_id));
                 match parse_group_id(&group_id).and_then(|_| {
                     history
                         .clear_conversation(&group_history_key(&group_id))
                         .map_err(|error| error.to_string())
                 }) {
                     Ok(()) => {
+                        purge_attachments(history, &attachment_receiver.vault(), attachments);
                         let _ = events.send(ClientEvent::GroupConversationCleared { group_id });
                     }
                     Err(message) => {
@@ -6805,17 +6827,28 @@ fn open_attachment(
 ) {
     let events = events.clone();
     tokio::task::spawn_blocking(move || {
-        let result = vault
-            .read(&id_bytes)
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| {
-                if thumbnail && mime.starts_with("image/") {
-                    thumbnail_data_url(&bytes)
-                        .map_err(|error| format!("anteprima non disponibile: {error}"))
-                } else {
-                    Ok(format!("data:{mime};base64,{}", BASE64.encode(bytes)))
-                }
-            });
+        // I byte di un file ricevuto non arrivano mai alla WebView così come
+        // sono: le immagini vengono ricodificate, il resto va esportato.
+        let own = vault.sent_by_us(&id_bytes);
+        let result = if !own && !mime.starts_with("image/") {
+            Err("per sicurezza questo file si apre solo dopo averlo esportato".to_owned())
+        } else {
+            vault
+                .read(&id_bytes)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| {
+                    if thumbnail && mime.starts_with("image/") {
+                        thumbnail_data_url(&bytes)
+                            .map_err(|error| format!("anteprima non disponibile: {error}"))
+                    } else if own {
+                        Ok(format!("data:{mime};base64,{}", BASE64.encode(bytes)))
+                    } else {
+                        images::reencode_view(&bytes)
+                            .map(|(mime, bytes)| images::data_url(mime, &bytes))
+                            .map_err(|error| format!("immagine non visualizzabile: {error}"))
+                    }
+                })
+        };
         let _ = events.send(match result {
             Ok(data_url) => ClientEvent::AttachmentOpened {
                 id,
@@ -8771,7 +8804,9 @@ fn receive_emoticon_offer(
         .cloned()
         .unwrap_or_else(|| format!(":e{}:", &hex_asset_id(&asset_id)[..6]));
     let peer_id = peer.to_string();
-    if let Some(reencoded) = images::load_received_emoticon(context.emotes, &asset_id) {
+    if let Some(reencoded) =
+        images::load_received_emoticon(context.emotes, context.avatars.key(), &asset_id)
+    {
         let _ = context.events.send(ClientEvent::EmoticonOffered {
             peer_id,
             emoticon: received_client_emoticon(&offer.metadata, &reencoded, &trigger),
@@ -8783,6 +8818,7 @@ fn receive_emoticon_offer(
             return ProtocolResponse::Rejected("immagini in elaborazione, riprova".into());
         };
         let store = context.emotes.to_path_buf();
+        let cache_key = context.avatars.key().clone();
         let events = context.events.clone();
         let offer = offer.clone();
         spawn_image_job(move || {
@@ -8795,7 +8831,7 @@ fn receive_emoticon_offer(
                 MAX_EMOTICON_SIDE as u32,
             )
             .and_then(|reencoded| {
-                images::store_received_emoticon(&store, &metadata.asset_id, &reencoded)
+                images::store_received_emoticon(&store, &cache_key, &metadata.asset_id, &reencoded)
                     .map(|_| reencoded)
             }) {
                 Ok(reencoded) => {
@@ -8982,6 +9018,36 @@ fn client_emoticon_spans(message: &TextMessage) -> Vec<ClientEmoticonSpan> {
             asset_id: hex_asset_id(&span.asset_id),
         })
         .collect()
+}
+
+/// Gli allegati citati nella cronologia di una conversazione.
+fn conversation_attachments(history: &History, conversation: &str) -> HashSet<[u8; 32]> {
+    attachment_ids(history.attachment_bodies(Some(conversation)))
+}
+
+fn attachment_ids(bodies: Result<Vec<String>, Box<dyn Error>>) -> HashSet<[u8; 32]> {
+    bodies
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|body| decode_attachment(body))
+        .filter_map(|(id, _, _)| parse_asset_id(&id).ok())
+        .collect()
+}
+
+/// Dopo aver svuotato o eliminato una conversazione: toglie dall'archivio
+/// cifrato gli allegati che nessun'altra conversazione cita più.
+fn purge_attachments(history: &History, vault: &attachments::Vault, removed: HashSet<[u8; 32]>) {
+    if removed.is_empty() {
+        return;
+    }
+    let Ok(bodies) = history.attachment_bodies(None) else {
+        // Senza l'elenco di ciò che resta non si cancella nulla.
+        return;
+    };
+    let kept = attachment_ids(Ok(bodies));
+    for id in removed.difference(&kept) {
+        vault.remove(id);
+    }
 }
 
 fn encode_attachment(manifest: &AttachmentManifest) -> String {
@@ -9619,32 +9685,43 @@ fn create_emoticon(
     if trigger.is_empty() {
         return Err("manca il trigger".into());
     }
-    let bytes = fs::read(path)?;
-    if bytes.len() > MAX_EMOTICON_BYTES {
+    let source = fs::read(path)?;
+    if source.len() > MAX_EMOTICON_BYTES {
         return Err(format!("massimo {MAX_EMOTICON_BYTES} byte").into());
     }
-    let mime = detect_mime(&bytes).ok_or("formato non supportato")?;
-    let size = imagesize::blob_size(&bytes)?;
+    let mime = detect_mime(&source).ok_or("formato non supportato")?;
+    let size = imagesize::blob_size(&source)?;
     if size.width > MAX_EMOTICON_SIDE || size.height > MAX_EMOTICON_SIDE {
         return Err(format!("dimensioni massime {MAX_EMOTICON_SIDE}x{MAX_EMOTICON_SIDE}").into());
     }
-    let asset_id = *blake3::hash(&bytes).as_bytes();
+    // Ai contatti non va il file scelto così com'è: si ricodifica, così
+    // metadati (EXIF, commenti, dati accodati) e nome del file restano qui.
+    let animated =
+        mime == Mime::Gif || mime == Mime::Webp && source.windows(4).any(|part| part == b"ANIM");
+    let mut side = MAX_EMOTICON_SIDE as u32;
+    let reencoded = loop {
+        let reencoded = images::reencode_emoticon(&source, mime, animated, side)
+            .map_err(|error| format!("immagine non utilizzabile: {error}"))?;
+        if reencoded.bytes.len() <= MAX_EMOTICON_BYTES {
+            break reencoded;
+        }
+        // Un PNG può pesare più del JPEG di partenza: si rimpicciolisce.
+        if reencoded.animated || side <= 32 {
+            return Err(format!("massimo {MAX_EMOTICON_BYTES} byte").into());
+        }
+        side = side * 3 / 4;
+    };
     let offer = EmoticonOffer {
         metadata: Emoticon {
-            asset_id,
-            mime,
-            width: size.width as u16,
-            height: size.height as u16,
-            animated: mime == Mime::Gif
-                || mime == Mime::Webp && bytes.windows(4).any(|part| part == b"ANIM"),
+            asset_id: *blake3::hash(&reencoded.bytes).as_bytes(),
+            mime: reencoded.mime,
+            width: reencoded.width,
+            height: reencoded.height,
+            animated: reencoded.animated,
             suggested_triggers: vec![trigger.to_owned()],
-            name: path
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or("emoticon")
-                .to_owned(),
+            name: "emoticon".into(),
         },
-        bytes,
+        bytes: reencoded.bytes,
     };
     save_offer(store, &offer, triggers)?;
     Ok(offer)
@@ -9818,12 +9895,13 @@ fn saved_emoticon_for_origin(store: &Path, origin: &[u8; 32]) -> Option<[u8; 32]
 /// da noi può verificarla; quello originale resta come alias.
 fn save_received_emoticon(
     store: &Path,
+    cache_key: &images::CacheKey,
     origin: [u8; 32],
     metadata: &Emoticon,
     trigger: &str,
     triggers: &mut Vec<Trigger>,
 ) -> Result<EmoticonOffer, Box<dyn Error>> {
-    let reencoded = images::load_received_emoticon(store, &origin)
+    let reencoded = images::load_received_emoticon(store, cache_key, &origin)
         .ok_or("emoticon ricevuta ancora in elaborazione")?;
     let offer = EmoticonOffer {
         metadata: Emoticon {
@@ -10285,10 +10363,12 @@ mod tests {
             name: "verde".into(),
         };
         let reencoded = images::reencode_emoticon(&original, Mime::Png, false, 512).unwrap();
-        images::store_received_emoticon(&store, &origin, &reencoded).unwrap();
+        let cache_key = images::CacheKey::new([7; 32]);
+        images::store_received_emoticon(&store, &cache_key, &origin, &reencoded).unwrap();
         let mut triggers = Vec::new();
         let saved =
-            save_received_emoticon(&store, origin, &metadata, ":v:", &mut triggers).unwrap();
+            save_received_emoticon(&store, &cache_key, origin, &metadata, ":v:", &mut triggers)
+                .unwrap();
         assert_ne!(saved.metadata.asset_id, origin);
         assert_ne!(saved.bytes, original);
         assert_eq!(
@@ -11814,10 +11894,22 @@ mod tests {
                 let first = until_avatar(&mut bob, alice.peer)
                     .await
                     .expect("avatar ricevuto");
-                let cached =
-                    fs::read(root.join("bob/avatars").join(format!("{}.png", alice.peer))).unwrap();
-                let size = imagesize::blob_size(&cached).unwrap();
+                let png = BASE64
+                    .decode(first.strip_prefix("data:image/png;base64,").unwrap())
+                    .unwrap();
+                let size = imagesize::blob_size(&png).unwrap();
                 assert_eq!((size.width, size.height), (192, 192));
+                // In cache: un solo file, cifrato e senza il peer nel nome.
+                let cached: Vec<_> = fs::read_dir(root.join("bob/avatars"))
+                    .unwrap()
+                    .flatten()
+                    .collect();
+                assert_eq!(cached.len(), 1);
+                assert!(!cached[0]
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(&alice.peer.to_string()));
+                assert!(imagesize::blob_size(&fs::read(cached[0].path()).unwrap()).is_err());
 
                 fs::write(&avatar_path, test_png(64, 64, [20, 20, 200, 255])).unwrap();
                 alice.send(ClientCommand::RefreshAvatar);
@@ -12097,6 +12189,28 @@ mod tests {
         assert!(thumbnail_data_url(b"non un'immagine").is_err());
     }
 
+    /// Un'emoticon creata da un file locale parte ricodificata: niente dati
+    /// accodati o metadati, e il nome del file resta sul dispositivo.
+    #[test]
+    fn created_emoticon_is_reencoded_and_drops_file_name() {
+        let store = std::env::temp_dir().join(format!("msnnext-created-emote-{}", now_ms()));
+        fs::create_dir_all(&store).unwrap();
+        let mut source = test_png(8, 8, [0, 160, 0, 255]);
+        source.extend_from_slice(b"posizione segreta");
+        let path = store.join("foto-di-casa-mia.png");
+        fs::write(&path, &source).unwrap();
+        let mut triggers = Vec::new();
+        let offer = create_emoticon(&path, ":casa:", &store, &mut triggers).unwrap();
+        assert_ne!(offer.bytes, source);
+        assert!(!offer.bytes.windows(7).any(|part| part == b"segreta"));
+        assert_eq!(
+            offer.metadata.asset_id,
+            *blake3::hash(&offer.bytes).as_bytes()
+        );
+        assert_eq!(offer.metadata.name, "emoticon");
+        fs::remove_dir_all(store).ok();
+    }
+
     /// Audit #8: le emoticon viaggiano col relay, ma una richiesta resta
     /// sotto il limite di libp2p.
     #[test]
@@ -12106,10 +12220,18 @@ mod tests {
         fs::create_dir_all(&store).unwrap();
         let mut triggers = Vec::new();
         let small = store.join("small.png");
-        fs::write(&small, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01").unwrap();
+        fs::write(&small, test_png(1, 1, [0, 0, 0, 255])).unwrap();
         create_emoticon(&small, ":piccola:", &store, &mut triggers).unwrap();
-        let mut big = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x02".to_vec();
-        big.resize(RELAY_EMOTICON_BUDGET, 0);
+        // Rumore: non si comprime, il PNG resta sopra il budget del relay.
+        let mut seed = 1_u32;
+        let noise = image::RgbaImage::from_fn(256, 256, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgba(seed.to_be_bytes())
+        });
+        let mut big = std::io::Cursor::new(Vec::new());
+        noise.write_to(&mut big, image::ImageFormat::Png).unwrap();
+        let big = big.into_inner();
+        assert!(big.len() > RELAY_EMOTICON_BUDGET && big.len() <= MAX_EMOTICON_BYTES);
         fs::write(store.join("big.png"), &big).unwrap();
         create_emoticon(&store.join("big.png"), ":grande:", &store, &mut triggers).unwrap();
 

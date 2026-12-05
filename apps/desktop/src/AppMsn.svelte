@@ -1905,7 +1905,9 @@
       showToast($t('toast.oldFileNoArchive'))
       return
     }
-    if (message.attachmentMime.startsWith('image/') || message.attachmentMime.startsWith('video/')) {
+    // I video ricevuti non vengono riprodotti nella WebView con i byte del
+    // mittente: si esportano e si aprono con il player di sistema.
+    if (message.attachmentMime.startsWith('image/') || (message.mine && message.attachmentMime.startsWith('video/'))) {
       await invoke('node_read_attachment', {
         id: message.attachmentId, mime: message.attachmentMime, thumbnail: false,
       }).catch((error) => showToast(String(error)))

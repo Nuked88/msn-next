@@ -16,6 +16,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use chacha20poly1305::{
+    aead::{rand_core::RngCore, Aead, OsRng},
+    KeyInit, XChaCha20Poly1305, XNonce,
+};
 use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
 use image::codecs::webp::WebPDecoder;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
@@ -189,6 +193,38 @@ fn reencode_animation(
     }))
 }
 
+/// Lato massimo di un'immagine ricevuta aperta a schermo intero.
+const VIEW_SIDE: u32 = 2560;
+
+/// Immagine ricevuta come allegato, da mostrare a schermo intero: come per
+/// avatar ed emoticon, alla WebView arrivano solo pixel ricodificati qui, mai
+/// i byte del mittente. Le GIF animate restano animate. Ritorna MIME e byte.
+pub fn reencode_view(bytes: &[u8]) -> Result<(&'static str, Vec<u8>), Box<dyn Error>> {
+    if bytes.starts_with(b"GIF8") {
+        if let Ok(Some(animation)) = reencode_animation(bytes, Mime::Gif, 4096) {
+            return Ok(("image/gif", animation.bytes));
+        }
+    }
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    match reader.format() {
+        Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP) => {}
+        _ => return Err("formato immagine non supportato".into()),
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode()?;
+    let image = if image.width() > VIEW_SIDE || image.height() > VIEW_SIDE {
+        image.thumbnail(VIEW_SIDE, VIEW_SIDE)
+    } else {
+        image
+    };
+    let (png, _, _) = encode_png(&image)?;
+    Ok(("image/png", png))
+}
+
 pub fn data_url(mime: &str, bytes: &[u8]) -> String {
     format!("data:{mime};base64,{}", BASE64.encode(bytes))
 }
@@ -217,32 +253,103 @@ impl Drop for ImageJob {
     }
 }
 
-/// Cache degli avatar ricodificati dei contatti: `<peer>.png` più `<peer>.id`
-/// con l'hash della versione originale ricevuta.
+/// Chiave locale delle cache di immagini: cifra i file e ne nasconde il nome,
+/// così la cartella non rivela né i contatti né le loro immagini.
+#[derive(Clone)]
+pub struct CacheKey {
+    cipher: XChaCha20Poly1305,
+    names: [u8; 32],
+}
+
+impl CacheKey {
+    pub fn new(key: [u8; 32]) -> Self {
+        Self {
+            cipher: XChaCha20Poly1305::new(
+                (&blake3::derive_key("msnnext image cache v1", &key)).into(),
+            ),
+            names: blake3::derive_key("msnnext image cache names v1", &key),
+        }
+    }
+
+    fn file_name(&self, kind: &str, subject: &[u8]) -> String {
+        let mut hasher = blake3::Hasher::new_keyed(&self.names);
+        hasher.update(kind.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(subject);
+        format!("{}.bin", &hasher.finalize().to_hex()[..40])
+    }
+
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut nonce = [0; 24];
+        OsRng.fill_bytes(&mut nonce);
+        let ciphertext = self
+            .cipher
+            .encrypt(XNonce::from_slice(&nonce), plaintext)
+            .map_err(|_| "cifratura immagine fallita")?;
+        let mut sealed = nonce.to_vec();
+        sealed.extend(ciphertext);
+        Ok(sealed)
+    }
+
+    fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
+        if sealed.len() < 24 {
+            return None;
+        }
+        self.cipher
+            .decrypt(XNonce::from_slice(&sealed[..24]), &sealed[24..])
+            .ok()
+    }
+}
+
+/// Toglie i file lasciati in chiaro dalle versioni precedenti: tutto ciò che
+/// non è un `.bin` cifrato. Le immagini tornano dai contatti alla prima
+/// occasione.
+fn remove_plain_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|value| value.to_str()) != Some("bin") {
+            fs::remove_file(path).ok();
+        }
+    }
+}
+
+/// Cache degli avatar ricodificati dei contatti: un file cifrato per contatto
+/// (hash della versione originale ricevuta + PNG), con nome non riconducibile
+/// al contatto.
 #[derive(Clone)]
 pub struct AvatarCache {
     dir: PathBuf,
-}
-
-fn safe_name(peer: &str) -> Option<&str> {
-    (!peer.is_empty() && peer.len() <= 128 && peer.chars().all(|c| c.is_ascii_alphanumeric()))
-        .then_some(peer)
+    key: CacheKey,
 }
 
 impl AvatarCache {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+    pub fn new(dir: PathBuf, key: CacheKey) -> Self {
+        remove_plain_files(&dir);
+        Self { dir, key }
+    }
+
+    pub fn key(&self) -> &CacheKey {
+        &self.key
+    }
+
+    fn path(&self, peer: &str) -> PathBuf {
+        self.dir.join(self.key.file_name("avatar", peer.as_bytes()))
+    }
+
+    fn load(&self, peer: &str) -> Option<([u8; 32], Vec<u8>)> {
+        let mut plain = self.key.open(&fs::read(self.path(peer)).ok()?)?;
+        if plain.len() <= 32 {
+            return None;
+        }
+        let png = plain.split_off(32);
+        Some((plain.try_into().ok()?, png))
     }
 
     pub fn cached_id(&self, peer: &str) -> Option<[u8; 32]> {
-        let peer = safe_name(peer)?;
-        if !self.dir.join(format!("{peer}.png")).is_file() {
-            return None;
-        }
-        let hex = fs::read_to_string(self.dir.join(format!("{peer}.id"))).ok()?;
-        blake3::Hash::from_hex(hex.trim())
-            .ok()
-            .map(|hash| *hash.as_bytes())
+        self.load(peer).map(|(id, _)| id)
     }
 
     pub fn store(
@@ -251,31 +358,20 @@ impl AvatarCache {
         avatar_id: &[u8; 32],
         png: &[u8],
     ) -> Result<(), Box<dyn Error>> {
-        let peer = safe_name(peer).ok_or("peer non valido")?;
         fs::create_dir_all(&self.dir)?;
-        fs::write(self.dir.join(format!("{peer}.png")), png)?;
-        fs::write(
-            self.dir.join(format!("{peer}.id")),
-            blake3::Hash::from_bytes(*avatar_id).to_hex().as_str(),
-        )?;
+        let mut plain = avatar_id.to_vec();
+        plain.extend_from_slice(png);
+        fs::write(self.path(peer), self.key.seal(&plain)?)?;
         Ok(())
     }
 
     /// `true` se c'era un avatar da togliere.
     pub fn remove(&self, peer: &str) -> bool {
-        let Some(peer) = safe_name(peer) else {
-            return false;
-        };
-        let removed = fs::remove_file(self.dir.join(format!("{peer}.png"))).is_ok();
-        fs::remove_file(self.dir.join(format!("{peer}.id"))).ok();
-        removed
+        fs::remove_file(self.path(peer)).is_ok()
     }
 
     pub fn data_url(&self, peer: &str) -> Option<String> {
-        let peer = safe_name(peer)?;
-        fs::read(self.dir.join(format!("{peer}.png")))
-            .ok()
-            .map(|bytes| data_url("image/png", &bytes))
+        self.load(peer).map(|(_, png)| data_url("image/png", &png))
     }
 }
 
@@ -284,47 +380,49 @@ pub fn received_emoticons_dir(store: &Path) -> PathBuf {
     store.join("received")
 }
 
-fn received_path(store: &Path, asset_id: &[u8; 32], mime: Mime) -> PathBuf {
-    let extension = match mime {
-        Mime::Gif => "gif",
-        _ => "png",
-    };
-    received_emoticons_dir(store).join(format!(
-        "{}.{extension}",
-        blake3::Hash::from_bytes(*asset_id).to_hex()
-    ))
+fn received_path(store: &Path, key: &CacheKey, asset_id: &[u8; 32]) -> PathBuf {
+    received_emoticons_dir(store).join(key.file_name("emoticon", asset_id))
 }
 
 pub fn store_received_emoticon(
     store: &Path,
+    key: &CacheKey,
     asset_id: &[u8; 32],
     reencoded: &Reencoded,
 ) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(received_emoticons_dir(store))?;
-    fs::write(
-        received_path(store, asset_id, reencoded.mime),
-        &reencoded.bytes,
-    )?;
+    let mut plain = vec![u8::from(reencoded.mime == Mime::Gif)];
+    plain.extend_from_slice(&reencoded.bytes);
+    fs::write(received_path(store, key, asset_id), key.seal(&plain)?)?;
     Ok(())
 }
 
 /// L'emoticon ricevuta e già ricodificata, se è in cache.
-pub fn load_received_emoticon(store: &Path, asset_id: &[u8; 32]) -> Option<Reencoded> {
-    [Mime::Gif, Mime::Png].into_iter().find_map(|mime| {
-        let bytes = fs::read(received_path(store, asset_id, mime)).ok()?;
-        let size = imagesize::blob_size(&bytes).ok()?;
-        Some(Reencoded {
-            animated: mime == Mime::Gif,
-            width: size.width as u16,
-            height: size.height as u16,
-            mime,
-            bytes,
-        })
+pub fn load_received_emoticon(
+    store: &Path,
+    key: &CacheKey,
+    asset_id: &[u8; 32],
+) -> Option<Reencoded> {
+    let mut plain = key.open(&fs::read(received_path(store, key, asset_id)).ok()?)?;
+    if plain.len() < 2 {
+        return None;
+    }
+    let bytes = plain.split_off(1);
+    let mime = if plain[0] == 1 { Mime::Gif } else { Mime::Png };
+    let size = imagesize::blob_size(&bytes).ok()?;
+    Some(Reencoded {
+        animated: mime == Mime::Gif,
+        width: size.width as u16,
+        height: size.height as u16,
+        mime,
+        bytes,
     })
 }
 
-/// Toglie dalla cache le emoticon ricevute più vecchie di un mese.
+/// Toglie dalla cache le emoticon ricevute più vecchie di un mese e quelle
+/// lasciate in chiaro dalle versioni precedenti.
 pub fn prune_received_emoticons(store: &Path) {
+    remove_plain_files(&received_emoticons_dir(store));
     let Ok(entries) = fs::read_dir(received_emoticons_dir(store)) else {
         return;
     };
@@ -414,7 +512,7 @@ mod tests {
     #[test]
     fn avatar_cache_round_trip() {
         let dir = std::env::temp_dir().join(format!("msnnext-avatars-{}", std::process::id()));
-        let cache = AvatarCache::new(dir.clone());
+        let cache = AvatarCache::new(dir.clone(), CacheKey::new([9; 32]));
         let id = [7u8; 32];
         assert_eq!(cache.cached_id("12D3KooWabc"), None);
         cache.store("12D3KooWabc", &id, &png(4, 4)).unwrap();
@@ -423,7 +521,19 @@ mod tests {
             .data_url("12D3KooWabc")
             .unwrap()
             .starts_with("data:image/png;base64,"));
-        assert!(cache.store("../evil", &id, b"x").is_err());
+        // Su disco: nome non riconducibile al contatto, contenuto cifrato.
+        let files: Vec<_> = fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(files.len(), 1);
+        assert!(!files[0]
+            .file_name()
+            .to_string_lossy()
+            .contains("12D3KooWabc"));
+        assert!(!fs::read(files[0].path()).unwrap().starts_with(b"\x89PNG"));
+        // I file in chiaro delle versioni precedenti spariscono all'avvio.
+        fs::write(dir.join("12D3KooWabc.png"), png(4, 4)).unwrap();
+        let cache = AvatarCache::new(dir.clone(), CacheKey::new([9; 32]));
+        assert!(!dir.join("12D3KooWabc.png").exists());
+        assert_eq!(cache.cached_id("12D3KooWabc"), Some(id));
         assert!(cache.remove("12D3KooWabc"));
         assert_eq!(cache.cached_id("12D3KooWabc"), None);
         fs::remove_dir_all(dir).ok();
