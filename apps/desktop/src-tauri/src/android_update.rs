@@ -61,6 +61,7 @@ pub async fn android_update_check<R: Runtime>(
         .target(ANDROID_TARGET)
         .executable_path(placeholder)
         .timeout(std::time::Duration::from_secs(30))
+        .configure_client(bundled_roots)
         .build()
         .map_err(|error| error.to_string())?
         .check()
@@ -101,6 +102,26 @@ pub async fn android_update_install<R: Runtime>(
         .map_err(|error| error.to_string())?;
     let path = write_apk(&app, &update.version, &bytes)?;
     install_apk(&app, path)
+}
+
+/// Il client HTTPS del plugin (reqwest + rustls) di default usa
+/// rustls-platform-verifier, che su Android va inizializzato via JNI con un
+/// componente Kotlin che il progetto non include: senza, la verifica del
+/// certificato va in panic e il comando non risponde mai (lo spinner di
+/// "ricerca aggiornamenti" restava acceso per sempre). Le radici Mozilla
+/// incluse nell'app evitano del tutto il verificatore di sistema.
+/// `configure_client` vale sia per il check sia per il download dell'APK.
+#[cfg(target_os = "android")]
+fn bundled_roots(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .filter_map(|cert| reqwest::Certificate::from_der(cert.as_ref()).ok());
+    builder.tls_certs_only(roots)
+}
+
+#[cfg(not(target_os = "android"))]
+fn bundled_roots<B>(builder: B) -> B {
+    builder
 }
 
 fn write_apk<R: Runtime>(

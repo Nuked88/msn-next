@@ -774,6 +774,17 @@
     profileOpen = true
   }
 
+  /** Never leave the update UI spinning: a command that doesn't answer becomes an error. */
+  function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timed out')), ms)
+      promise.then(
+        (value) => { clearTimeout(timer); resolve(value) },
+        (error) => { clearTimeout(timer); reject(error) },
+      )
+    })
+  }
+
   async function checkForUpdates(force: boolean) {
     if (!isTauri() || !updatesSupported || updateStatus === 'checking' || updateStatus === 'downloading' || updateStatus === 'installing') return
     if (!force && Date.now() - lastUpdateCheck < updateCheckIntervalMs) return
@@ -784,7 +795,8 @@
     updateMessage = $t('update.checking')
     try {
       const update: UpdateCandidate | null = isAndroid
-        ? await invoke<AndroidUpdate | null>('android_update_check').then((found) => found && { version: found.version, desktop: null })
+        ? await withTimeout(invoke<AndroidUpdate | null>('android_update_check'), 60_000)
+            .then((found) => found && { version: found.version, desktop: null })
         : await check({ timeout: 30_000 }).then((found) => found && { version: found.version, desktop: found })
       await updateCandidate?.desktop?.close()
       if (!update) {
@@ -856,7 +868,7 @@
           : 0
       })
       // Scarica, verifica la firma e apre l'installer di sistema.
-      await invoke('android_update_install')
+      await withTimeout(invoke('android_update_install'), 15 * 60_000)
       updateProgress = 100
       // Se l'utente annulla l'installer, il pulsante resta per riprovare.
       updateStatus = 'available'

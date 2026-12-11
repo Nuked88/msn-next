@@ -3747,6 +3747,7 @@ dependencies = [
  "log",
  "msnnext",
  "qrcode",
+ "reqwest",
  "rqrr",
  "serde",
  "serde_json",
@@ -3763,6 +3764,7 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-updater",
  "tokio",
+ "webpki-root-certs",
 ]
 
 [[package]]
