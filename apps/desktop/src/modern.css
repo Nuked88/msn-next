@@ -593,3 +593,274 @@
 .avatar-shell.me,
 .avatar-shell.me > span,
 .avatar-shell.me > img { border-radius: 50%; }
+
+/* =====================================================================
+   Rifinitura visiva: avatar colorati, bolle piene, sfondo chat vivo.
+   ===================================================================== */
+:root {
+  --accent-a: color-mix(in srgb, var(--blue) 86%, #0b1220);
+  --accent-b: color-mix(in srgb, var(--blue) 68%, #0b1220);
+  --accent-grad: linear-gradient(135deg, var(--accent-a), var(--accent-b));
+  --on-accent: #ffffff;
+  --glow: color-mix(in srgb, var(--blue) 30%, transparent);
+}
+
+:root[data-theme="dark"] {
+  --accent-a: color-mix(in srgb, var(--blue) 70%, #0b1220);
+  --accent-b: color-mix(in srgb, var(--blue) 52%, #0b1220);
+  --glow: color-mix(in srgb, var(--blue) 22%, transparent);
+}
+
+/* Avatar con iniziale: cerchio a gradiente, una tinta per persona. */
+.avatar-shell[style*="--hue"] {
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  box-shadow: none;
+}
+
+.avatar-shell[style*="--hue"] > span,
+.avatar-shell[style*="--hue"].group-chat-avatar,
+.avatar-shell[style*="--hue"].group-avatar {
+  border-radius: 50%;
+  color: #ffffff;
+  background:
+    radial-gradient(circle at 30% 22%, rgba(255, 255, 255, 0.38), transparent 46%),
+    linear-gradient(140deg, hsl(var(--hue) 78% 64%), hsl(calc(var(--hue) + 38) 72% 46%));
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  font-weight: 700;
+}
+
+:root[data-theme="dark"] .avatar-shell[style*="--hue"] > span,
+:root[data-theme="dark"] .avatar-shell[style*="--hue"].group-chat-avatar,
+:root[data-theme="dark"] .avatar-shell[style*="--hue"].group-avatar {
+  background:
+    radial-gradient(circle at 30% 22%, rgba(255, 255, 255, 0.22), transparent 46%),
+    linear-gradient(140deg, hsl(var(--hue) 58% 50%), hsl(calc(var(--hue) + 38) 56% 34%));
+}
+
+.avatar-shell[style*="--hue"].group-chat-avatar,
+.avatar-shell[style*="--hue"].group-avatar { display: grid; place-items: center; color: #ffffff; }
+
+.avatar-shell[style*="--hue"] > img { border-radius: 50%; }
+
+.avatar-shell[style*="--hue"] > i {
+  right: -1px;
+  bottom: -1px;
+  border-width: 2.5px;
+  border-color: var(--surface);
+}
+
+.contact-avatar.offline { opacity: 0.8; filter: saturate(0.45); }
+
+.avatar-shell.me { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px color-mix(in srgb, var(--blue) 45%, transparent); }
+
+/* Colonna sinistra con un velo di colore in alto. */
+.contacts-pane {
+  background:
+    radial-gradient(120% 60% at 0% 0%, color-mix(in srgb, var(--blue) 9%, transparent), transparent 60%),
+    var(--surface);
+}
+
+.app-titlebar { background: color-mix(in srgb, var(--blue) 5%, var(--surface)); }
+
+.profile-copy strong { letter-spacing: -0.01em; }
+
+.roster-filters button.active {
+  color: var(--on-accent);
+  background: var(--accent-grad);
+  box-shadow: 0 2px 8px var(--glow);
+}
+
+.contact-row { transition: background 140ms ease, transform 140ms ease; }
+.contact-row:active { transform: scale(0.985); }
+
+.contact-row.active {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--blue) 16%, var(--surface)), color-mix(in srgb, var(--blue) 7%, var(--surface)));
+}
+
+.contact-row.active .row-top strong { color: var(--blue-strong); }
+
+.unread {
+  color: var(--on-accent);
+  background: var(--accent-grad);
+  box-shadow: 0 2px 6px var(--glow);
+}
+
+/* Sfondo chat: aloni di colore e una trama a puntini leggerissima. */
+.conversation,
+.messages,
+.composer-wrap { background: transparent; }
+
+.conversation {
+  background:
+    radial-gradient(circle, color-mix(in srgb, var(--text-strong) 5%, transparent) 1px, transparent 1.6px) 0 0 / 22px 22px,
+    radial-gradient(70% 55% at 100% 0%, color-mix(in srgb, var(--blue) 13%, transparent), transparent 70%),
+    radial-gradient(60% 50% at 0% 100%, color-mix(in srgb, var(--cyan) 11%, transparent), transparent 70%),
+    var(--chat-bg);
+}
+
+.conversation-header {
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  backdrop-filter: blur(14px) saturate(1.4);
+}
+
+.conversation-person strong { font-size: 0.8125rem; letter-spacing: -0.01em; }
+
+.day-separator span,
+.session-start span {
+  background: color-mix(in srgb, var(--surface-raised) 72%, transparent);
+  backdrop-filter: blur(8px);
+}
+
+/* Bolle */
+.bubble {
+  border-color: color-mix(in srgb, var(--line) 70%, transparent);
+  box-shadow:
+    0 1px 1px color-mix(in srgb, var(--text-strong) 6%, transparent),
+    0 3px 10px color-mix(in srgb, var(--text-strong) 5%, transparent);
+  transform-origin: bottom left;
+  animation: bubble-in 220ms cubic-bezier(0.22, 1.2, 0.36, 1) both;
+}
+
+.message-line.mine .bubble {
+  border-color: transparent;
+  background: var(--accent-grad);
+  box-shadow: 0 2px 10px var(--glow);
+  transform-origin: bottom right;
+}
+
+.message-line.mine .bubble > p,
+.message-line.mine .bubble .deleted-message { color: var(--on-accent); }
+.message-line.mine .message-meta,
+.message-line.mine .message-meta .sent-check,
+.message-line.mine .relayed-badge { color: color-mix(in srgb, var(--on-accent) 78%, transparent); }
+
+.message-line.mine .bubble .file-line { color: var(--on-accent); background: rgba(255, 255, 255, 0.14); }
+.message-line.mine .bubble .file-line b,
+.message-line.mine .bubble .file-line small { color: var(--on-accent); }
+.message-line.mine .file-icon { color: var(--blue-strong); background: #ffffff; }
+
+.message-line.mine.deleted .bubble { background: transparent; border-color: var(--line-strong); box-shadow: none; }
+.message-line.mine.deleted .bubble .deleted-message,
+.message-line.mine.deleted .message-meta { color: var(--muted); }
+
+.message-sender { color: hsl(var(--hue, 200) 60% 45%); }
+
+@keyframes bubble-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.96); }
+}
+
+.nudge-message {
+  border: 0;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--yellow) 22%, var(--surface-raised)), color-mix(in srgb, var(--yellow) 10%, var(--surface-raised)));
+  box-shadow: 0 3px 12px color-mix(in srgb, var(--yellow) 22%, transparent);
+}
+
+.nudge-message > span { background: linear-gradient(140deg, #ffc94a, #f08c1a); }
+
+/* Barra di scrittura flottante */
+.composer-wrap { padding-top: 6px; }
+
+.composer-field {
+  border-color: color-mix(in srgb, var(--line) 80%, transparent);
+  border-radius: 26px;
+  background: color-mix(in srgb, var(--input) 92%, transparent);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 4px 18px color-mix(in srgb, var(--text-strong) 8%, transparent);
+}
+
+.send-button {
+  background: var(--accent-grad);
+  box-shadow: 0 4px 14px var(--glow);
+  transition: transform 160ms cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 160ms ease, opacity 160ms ease;
+}
+
+.send-button:not(:disabled):hover { transform: scale(1.06); filter: none; }
+.send-button:not(:disabled):active { transform: scale(0.94); }
+
+.send-button:disabled {
+  color: var(--faint);
+  background: color-mix(in srgb, var(--surface-raised) 85%, transparent);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--text-strong) 6%, transparent);
+}
+
+.new-chat-fab {
+  background: var(--accent-grad);
+  box-shadow: 0 8px 22px var(--glow), 0 2px 6px color-mix(in srgb, var(--text-strong) 12%, transparent);
+}
+
+/* Pulsante primario e intestazioni delle finestre allineati all'accento. */
+.primary-button {
+  border-color: transparent !important;
+  color: var(--on-accent) !important;
+  background: var(--accent-grad) !important;
+  box-shadow: 0 3px 12px var(--glow) !important;
+}
+
+.primary-button:disabled { opacity: 0.55; }
+
+.modal { box-shadow: 0 24px 70px color-mix(in srgb, var(--text-strong) 22%, transparent); }
+
+.popup-menu {
+  background: color-mix(in srgb, var(--surface-raised) 88%, transparent);
+  backdrop-filter: blur(18px) saturate(1.5);
+}
+
+.security-badge.secure { color: var(--green); background: var(--green-soft); border-color: transparent; }
+
+.contact-list::-webkit-scrollbar,
+.messages::-webkit-scrollbar { width: 8px; }
+.contact-list::-webkit-scrollbar-thumb,
+.messages::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 8px; background: var(--line-strong) padding-box; }
+
+/* Su schermi larghi la conversazione resta una colonna leggibile al centro. */
+.messages { padding-inline: max(clamp(14px, 4vw, 56px), calc((100% - 940px) / 2)); }
+
+/* ---------- Impostazioni ---------- */
+.settings-navigation button.active {
+  border-color: transparent;
+  color: var(--blue-strong);
+  background: color-mix(in srgb, var(--blue) 13%, var(--surface));
+  box-shadow: none;
+}
+
+.settings-theme-control { border-radius: var(--radius-pill); }
+.settings-theme-control button { border-radius: var(--radius-pill); }
+.settings-theme-control button.active { border-color: transparent; color: var(--on-accent); background: var(--accent-grad); box-shadow: 0 2px 8px var(--glow); }
+
+/* Interruttori al posto delle caselle nelle righe impostazioni. */
+.settings-row input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 40px;
+  height: 24px;
+  margin: 0;
+  flex: 0 0 auto;
+  border: 0;
+  border-radius: 999px;
+  background: var(--line-strong);
+  cursor: pointer;
+  transition: background 180ms ease;
+}
+
+.settings-row input[type="checkbox"]::after {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  content: "";
+  transition: transform 200ms cubic-bezier(0.34, 1.4, 0.64, 1);
+}
+
+.settings-row input[type="checkbox"]:checked { background: var(--accent-grad); }
+.settings-row input[type="checkbox"]:checked::after { transform: translateX(16px); }
+.settings-row input[type="checkbox"]:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+
+.contact-name-row input { height: var(--control-h); font-size: 0.6875rem; }

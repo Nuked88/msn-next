@@ -1691,6 +1691,13 @@
     return prefix + last.body
   }
 
+  /** Tinta stabile per gli avatar con iniziale: ogni nome ha il suo colore. */
+  function hue(seed: string | undefined): string {
+    let h = 0
+    for (const ch of seed || '') h = (h * 31 + ch.charCodeAt(0)) >>> 0
+    return `--hue:${h % 360}`
+  }
+
   function shortTime(ms: number): string {
     if (!ms) return ''
     const date = new Date(ms)
@@ -2751,6 +2758,7 @@
       <header class="my-profile">
         <div
           class="avatar-shell me status-trigger"
+          style={hue(peerId)}
           data-status={running ? presenceStatus : 'offline'}
           role="button"
           tabindex="0"
@@ -2818,7 +2826,7 @@
           {#if item.group}
             {@const group = item.group}
             <button class:active={group.id === selectedGroupId} class:has-unread={item.unread > 0} class="contact-row group-chat-row" oncontextmenu={(event) => showGroupMenu(event, group)} onclick={() => selectGroup(group.id)}>
-              <span class="avatar-shell contact-avatar group-chat-avatar"><UsersRound size={18} /></span>
+              <span class="avatar-shell contact-avatar group-chat-avatar" style={hue(group.id)}><UsersRound size={20} /></span>
               <span class="contact-copy">
                 <span class="row-top"><strong>{item.name}</strong><time>{shortTime(item.lastMs)}</time></span>
                 <span class="row-bottom"><small>{item.preview}</small><span class="roster-indicators">{#if item.muted}<BellOff class="muted-conversation" size={13} />{/if}{#if item.unread}<b class="unread">{item.unread}</b>{/if}</span></span>
@@ -2833,7 +2841,7 @@
               oncontextmenu={(event) => showContactMenu(event, contact)}
               onclick={() => selectContact(contact.peerId)}
             >
-              <span class:offline={!contact.online} class="avatar-shell contact-avatar">
+              <span class:offline={!contact.online} class="avatar-shell contact-avatar" style={hue(contact.peerId)}>
                 {#if contactAvatars[contact.peerId]}<img src={contactAvatars[contact.peerId]} alt="" />{:else}<span>{contact.name.slice(0, 1).toUpperCase()}</span>{/if}
                 <i class:online={contact.online} data-status={contact.online ? (contactStatuses[contact.peerId] || 'online') : 'offline'}></i>
               </span>
@@ -2871,7 +2879,7 @@
           <button class="mobile-roster-button" aria-label={$t('conv.openList')} onclick={closeMobileChat}>
             <ArrowLeft size={20} />
           </button>
-          <div class="avatar-shell large">
+          <div class="avatar-shell large" class:group-avatar={!!activeGroup} style={hue(activeGroup?.id || activeContact?.peerId)}>
             {#if activeGroup}<UsersRound size={20} />{:else if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase() || '?'}</span>{/if}
             {#if activeContact}<i class:online={activeContact.online}></i>{/if}
           </div>
@@ -2917,7 +2925,7 @@
             </div>
           {:else if messages.length === 0}
             <div class="conversation-empty">
-              <div class="avatar-shell hero-avatar">
+              <div class="avatar-shell hero-avatar" class:group-avatar={!!activeGroup} style={hue(activeGroup?.id || activeContact?.peerId)}>
                 {#if activeGroup}<UsersRound size={30} />{:else}{#if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase()}</span>{/if}<i class:online={activeContact?.online}></i>{/if}
               </div>
               <h2>{activeGroup?.name || activeContact?.name}</h2>
@@ -2945,7 +2953,7 @@
                 {@const next = messages[index + 1]}
                 {@const lastOfRun = !next || next.kind === 'nudge' || next.mine !== message.mine || (next.senderPeerId || '') !== (message.senderPeerId || '') || !sameDay(next.timestampMs, message.timestampMs)}
                 <article class:mine={message.mine} class:file-message={message.kind === 'file'} class:deleted={message.deleted} class:continued={sameSender} class:last-of-run={lastOfRun} class="message-line" oncontextmenu={(event) => openMessageMenu(event, message)}>
-                  {#if activeGroup && !message.mine && !sameSender}<strong class="message-sender">{senderName(message)}</strong>{/if}
+                  {#if activeGroup && !message.mine && !sameSender}<strong class="message-sender" style={hue(message.senderPeerId)}>{senderName(message)}</strong>{/if}
                   <div class="bubble">
                     {#if message.deleted}
                       <p class="deleted-message"><Trash2 size={13} /> {message.mine ? $t('msg.deletedByYou') : $t('msg.deletedMessage')}</p>
@@ -2986,7 +2994,7 @@
           <aside class="details-pane">
             <header><strong>{$t('details.title')}</strong><button aria-label={$t('details.close')} onclick={() => detailsOpen = false}><X size={17} /></button></header>
             <div class="detail-profile">
-              <div class="avatar-shell profile-avatar">
+              <div class="avatar-shell profile-avatar" class:group-avatar={!!activeGroup} style={hue(activeGroup?.id || activeContact?.peerId || peerId)}>
                 {#if activeGroup}<UsersRound size={25} />{:else}{#if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else if !activeContact && avatarDataUrl}<img src={avatarDataUrl} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase() || displayName.slice(0, 1).toUpperCase()}</span>{/if}<i class:online={activeContact?.online || running}></i>{/if}
               </div>
               <strong>{activeGroup?.name || activeContact?.name || displayName}</strong>
@@ -3642,7 +3650,7 @@
     {@const request = contactRequests[0]}
     <div class="modal-backdrop contact-request-backdrop">
       <div class="modal contact-request-modal" role="dialog" aria-modal="true" aria-labelledby="contact-request-title">
-        <span class="avatar-shell contact-request-avatar"><span>{request.name.slice(0, 1).toUpperCase()}</span></span>
+        <span class="avatar-shell contact-request-avatar" style={hue(request.peerId)}><span>{request.name.slice(0, 1).toUpperCase()}</span></span>
         <div class="contact-request-copy">
           <strong id="contact-request-title">{$t('contactRequest.title')}</strong>
           <small>{$t(request.viaInvite ? 'contactRequest.usedInvite' : 'contactRequest.wants', { name: request.name })}</small>
