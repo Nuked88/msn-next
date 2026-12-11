@@ -4143,3 +4143,11 @@ span.draft-emoticon { width: auto; font-size: 1.2em; }
   .file-offers-pill { right: 12px; }
 }
 .file-line.receiving b { color: var(--muted); }
+
+/* Copre l'app finché non si sa se è bloccata (vedi lib/AppLock.svelte). */
+.app-lock-cover {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  background: var(--app-bg);
+}

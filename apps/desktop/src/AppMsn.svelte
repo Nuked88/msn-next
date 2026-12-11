@@ -23,6 +23,9 @@
   import { check, type Update } from '@tauri-apps/plugin-updater'
   import QRCode from 'qrcode'
   import { sounds } from './lib/sounds'
+  import AppLock from './lib/AppLock.svelte'
+  import AppLockSettings from './lib/AppLockSettings.svelte'
+  import { disabledLockStatus, shouldLockAfter, type LockStatus, type UnlockOutcome } from './lib/appLock'
   import { t, locale, available as availableLocales } from './lib/i18n'
   import { onMount, tick } from 'svelte'
   import {
@@ -218,7 +221,7 @@
     | { type: 'stopped' }
 
   type Theme = 'light' | 'dark' | 'system'
-  type SettingsSection = 'profile' | 'appearance' | 'devices' | 'data' | 'updates' | 'network'
+  type SettingsSection = 'profile' | 'appearance' | 'security' | 'devices' | 'data' | 'updates' | 'network'
   type UpdateStatus = 'idle' | 'checking' | 'available' | 'downloading' | 'installing' | 'current' | 'error'
   // desktop: aggiornamento del plugin updater; null = APK Android (lato Rust).
   type UpdateCandidate = { version: string; desktop: Update | null }
@@ -298,7 +301,7 @@
     if (!notificationsEnabled) return
     if (!(await ensureNotifPermission())) return
     try {
-      if (notificationShowContent) {
+      if (notificationShowContent && !appLocked) {
         sendNotification({ title, body })
       } else {
         // Stesso id: su Android la notifica precedente viene sostituita.
@@ -443,6 +446,15 @@
   let linkedDevices: LinkedDevice[] = []
   let securityIntroOpen = typeof localStorage !== 'undefined'
     && localStorage.getItem(securityIntroKey) !== 'seen'
+  // Blocco app (PIN, impronta, PIN di emergenza): lo stato vero è nel backend.
+  const lockIntroKey = 'msnnext-app-lock-intro-v1'
+  let lockStatus: LockStatus = disabledLockStatus
+  let lockChecked = !isTauri()
+  let appLocked = false
+  let lockIntroOpen = false
+  let lockSetupFromIntro = false
+  let hiddenAt: number | null = null
+  let autoLockTimer: ReturnType<typeof setTimeout> | undefined
   let avatarDataUrl = ''
   let previewSentImages = true
   let startMinimized = true
@@ -625,6 +637,16 @@
       }
     }
     document.addEventListener('visibilitychange', refreshPendingContactRequests)
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') windowHidden()
+      else windowShown()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    let unlistenHidden: UnlistenFn | undefined
+    if (isTauri()) {
+      void refreshLock()
+      void listen('window-hidden', windowHidden).then((stop) => unlistenHidden = stop)
+    }
     if (isTauri()) {
       void getVersion().then((version) => appVersion = version)
       // Android: il QR letto dalla fotocamera di sistema apre msnnext://add/…
@@ -655,6 +677,7 @@
       void appWindow.isFocused().then((focused) => windowFocused = focused)
       void appWindow.onFocusChanged(({ payload: focused }) => {
         windowFocused = focused
+        if (focused) windowShown()
         if (focused) {
           privateNotificationCount = 0
           void requestPendingContactRequests()
@@ -681,6 +704,9 @@
       window.removeEventListener('contextmenu', blockNativeMenu)
       window.removeEventListener('keydown', openPreferences)
       document.removeEventListener('visibilitychange', refreshPendingContactRequests)
+      document.removeEventListener('visibilitychange', onVisibility)
+      unlistenHidden?.()
+      if (autoLockTimer) clearTimeout(autoLockTimer)
       media.removeEventListener('change', syncSystemTheme)
     }
   })
@@ -1043,6 +1069,77 @@
   function closeSecurityIntro() {
     localStorage.setItem(securityIntroKey, 'seen')
     securityIntroOpen = false
+    maybeSuggestLock()
+  }
+
+  async function refreshLock() {
+    try {
+      lockStatus = await invoke<LockStatus>('app_lock_status')
+      appLocked = lockStatus.locked
+    } catch (error) {
+      console.warn('app lock status unavailable', error)
+    } finally {
+      lockChecked = true
+    }
+  }
+
+  async function lockNow() {
+    statusMenuOpen = false
+    if (!lockStatus.enabled) return
+    try {
+      if (await invoke<boolean>('app_lock_lock')) await refreshLock()
+    } catch (error) {
+      showToast(String(error))
+    }
+  }
+
+  // Finestra nascosta (tray, app in background): il blocco scatta subito o
+  // dopo il ritardo scelto. Al ritorno si ricontrolla, perché i timer in
+  // background possono essere sospesi.
+  function windowHidden() {
+    if (!lockStatus.enabled || appLocked) return
+    hiddenAt ??= Date.now()
+    if (autoLockTimer) clearTimeout(autoLockTimer)
+    if (lockStatus.lockAfterSecs === 0) void lockNow()
+    else autoLockTimer = setTimeout(() => void lockNow(), lockStatus.lockAfterSecs * 1000)
+  }
+
+  function windowShown() {
+    if (autoLockTimer) clearTimeout(autoLockTimer)
+    autoLockTimer = undefined
+    if (lockStatus.enabled && !appLocked && shouldLockAfter(hiddenAt, Date.now(), lockStatus.lockAfterSecs)) void lockNow()
+    hiddenAt = null
+  }
+
+  function handleUnlock(outcome: UnlockOutcome) {
+    if (outcome === 'restart') {
+      // Account sostituito dal backend: si riparte da zero senza lasciare in
+      // memoria o nel browser nulla dell'account precedente.
+      localStorage.removeItem(notificationMutesKey)
+      window.location.reload()
+      return
+    }
+    appLocked = false
+    hiddenAt = null
+    void refreshLock()
+  }
+
+  // Suggerisce il PIN una volta, dopo il setup e l'introduzione sulla sicurezza.
+  function maybeSuggestLock() {
+    if (!isTauri() || !lockChecked || lockStatus.enabled || setupOpen || securityIntroOpen) return
+    if (localStorage.getItem(lockIntroKey) === 'seen') return
+    lockIntroOpen = true
+  }
+
+  function closeLockIntro(setup: boolean) {
+    localStorage.setItem(lockIntroKey, 'seen')
+    lockIntroOpen = false
+    if (setup) {
+      lockSetupFromIntro = true
+      openSettings('security')
+      // Il pannello legge il valore solo quando si apre.
+      void tick().then(() => lockSetupFromIntro = false)
+    }
   }
 
   function handleEvent(event: ClientEvent) {
@@ -1052,6 +1149,7 @@
       displayName = event.displayName
       running = true
       setupOpen = false
+      maybeSuggestLock()
       void invoke('node_request_account_security').catch(() => {})
       if (pendingContactLink) void addContactFromLink()
       if (effectsSounds) sounds.signIn()
@@ -2803,6 +2901,7 @@
             {:else}
               <button role="menuitem" onclick={() => { statusMenuOpen = false; void startNode(false) }}>{$t('action.connect')}</button>
             {/if}
+            {#if lockStatus.enabled}<button role="menuitem" onclick={() => void lockNow()}><LockKeyhole size={14} />{$t('lock.lockNow')}</button>{/if}
             <button role="menuitem" class="danger-item" disabled={loggingOut} onclick={() => void logout()}><LogOut size={14} />{$t('action.disconnect')}</button>
           </div>
         {/if}
@@ -3387,6 +3486,7 @@
         <nav class="settings-navigation" aria-label={$t('settings.sections')}>
           <button class:active={settingsSection === 'profile'} aria-current={settingsSection === 'profile' ? 'page' : undefined} onclick={() => settingsSection = 'profile'}><UserRound size={17} /><span>{$t('settings.nav.profile')}</span></button>
           <button class:active={settingsSection === 'appearance'} aria-current={settingsSection === 'appearance' ? 'page' : undefined} onclick={() => settingsSection = 'appearance'}><Palette size={17} /><span>{$t('settings.nav.appearance')}</span></button>
+          <button class:active={settingsSection === 'security'} aria-current={settingsSection === 'security' ? 'page' : undefined} onclick={() => settingsSection = 'security'}><LockKeyhole size={17} /><span>{$t('settings.nav.security')}</span></button>
           <button class:active={settingsSection === 'devices'} aria-current={settingsSection === 'devices' ? 'page' : undefined} onclick={() => settingsSection = 'devices'}><Monitor size={17} /><span>{$t('settings.nav.devices')}</span></button>
           <button class:active={settingsSection === 'data'} aria-current={settingsSection === 'data' ? 'page' : undefined} onclick={() => settingsSection = 'data'}><Database size={17} /><span>{$t('settings.nav.data')}</span></button>
           <button class:active={settingsSection === 'updates'} aria-current={settingsSection === 'updates' ? 'page' : undefined} onclick={() => settingsSection = 'updates'}>
@@ -3446,6 +3546,8 @@
                 </label>
               </div>
             </section>
+          {:else if settingsSection === 'security'}
+            <AppLockSettings status={lockStatus} onchange={refreshLock} startWithSetup={lockSetupFromIntro} />
           {:else if settingsSection === 'devices'}
             <section class="settings-panel" aria-labelledby="linked-devices-title">
               <header class="settings-panel-heading">
@@ -3708,6 +3810,28 @@
       </div>
     </div>
   </div>
+{/if}
+
+{#if lockIntroOpen && !appLocked && !setupOpen}
+  <div class="modal-backdrop security-intro-backdrop">
+    <div class="modal security-intro-modal" role="dialog" aria-modal="true" aria-labelledby="lock-intro-title">
+      <div class="modal-heading">
+        <span><LockKeyhole size={24} /></span>
+        <div><p class="step-label">{$t('lock.intro.step')}</p><h2 id="lock-intro-title">{$t('lock.intro.title')}</h2></div>
+      </div>
+      <p class="security-intro-lead">{$t(lockStatus.biometricAvailable ? 'lock.intro.bodyFingerprint' : 'lock.intro.body')}</p>
+      <div class="confirm-actions">
+        <button class="secondary-button" onclick={() => closeLockIntro(false)}>{$t('lock.intro.later')}</button>
+        <button class="primary-button" onclick={() => closeLockIntro(true)}>{$t('lock.intro.setup')}</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if appLocked}
+  <AppLock status={lockStatus} name={displayName} avatar={avatarDataUrl} onunlock={handleUnlock} />
+{:else if !lockChecked}
+  <div class="app-lock-cover" aria-hidden="true"></div>
 {/if}
 
 {#if toastText}

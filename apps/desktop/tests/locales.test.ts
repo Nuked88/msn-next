@@ -18,7 +18,9 @@ test('le traduzioni usano gli stessi segnaposto', () => {
 })
 
 test('ogni chiave usata dalla UI esiste', () => {
-  const source = read('../src/AppMsn.svelte')
+  const source = ['../src/AppMsn.svelte', '../src/lib/AppLock.svelte', '../src/lib/AppLockSettings.svelte']
+    .map(read)
+    .join('\n')
   const used = new Set([...source.matchAll(/\$t\('([^']+)'/g)].map((match) => match[1]))
   const missing = [...used].filter((key) => !(key in en))
   assert.deepEqual(missing, [])

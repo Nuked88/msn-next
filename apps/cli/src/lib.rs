@@ -2,6 +2,7 @@ mod attachments;
 mod connectivity;
 mod contacts;
 mod crypto;
+mod decoy;
 mod devices;
 mod history;
 mod images;
@@ -19,6 +20,7 @@ use crypto::{
     accepts_inbound, needs_outbound_handshake, respond as respond_hybrid, should_initiate,
     HybridInitiator, HybridResponse, RatchetMessage, RatchetSession, SessionKey,
 };
+pub use decoy::seed_decoy_history;
 use devices::{
     AccountRoot, AccountRotation, DeviceDescriptor, DeviceRequest, DeviceResponse, PairingLink,
     RevokedDevice, SealedDeviceMessage,
@@ -382,6 +384,11 @@ pub fn preview_device_link(link: &str) -> Result<DeviceLinkPreview, String> {
         peer_id: pairing.inviter.peer_id,
         expires_at_ms: pairing.expires_at_ms,
     })
+}
+
+/// Chiave SQLCipher della cronologia locale, derivata dall'identità.
+fn history_key(identity_bytes: &[u8]) -> [u8; 32] {
+    blake3::derive_key("msnnext local history v1", identity_bytes)
 }
 
 pub fn generate_secret() -> [u8; 32] {
@@ -998,7 +1005,7 @@ async fn run_node(
     let account_key = args
         .account_key
         .unwrap_or_else(|| blake3::derive_key("msnnext account root v1", &identity_bytes));
-    let history_key = blake3::derive_key("msnnext local history v1", &identity_bytes);
+    let history_key = history_key(&identity_bytes);
     let attachment_key = blake3::derive_key("msnnext attachment vault v1", &identity_bytes);
     let image_cache_key = images::CacheKey::new(blake3::derive_key(
         "msnnext image cache v1",

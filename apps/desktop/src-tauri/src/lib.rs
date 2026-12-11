@@ -26,6 +26,7 @@ use tauri::{
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 mod android_update;
+mod app_lock;
 mod picked_files;
 use tokio::sync::mpsc;
 
@@ -1384,6 +1385,7 @@ fn erase_account_data(data_dir: &Path) -> Result<(), String> {
             || name.starts_with("account-data-before-restore-")
             || name.starts_with(".history-restore-")
             || name == "profile-avatar.png"
+            || name.starts_with("app-lock.json")
             || matches!(
                 name.as_str(),
                 "profile.json" | "downloads" | "emoticons" | "avatars"
@@ -1833,6 +1835,10 @@ pub fn run() {
                     ])
                     .build(),
             )?;
+            app.manage(app_lock::AppLockState::load(app.handle()));
+            // Impronta per sbloccare l'app: solo mobile.
+            #[cfg(mobile)]
+            app.handle().plugin(tauri_plugin_biometric::init())?;
             // Scanner QR con fotocamera nativa: solo mobile.
             #[cfg(mobile)]
             app.handle().plugin(tauri_plugin_barcode_scanner::init())?;
@@ -1915,6 +1921,9 @@ pub fn run() {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let _ = window.hide();
+                    // Il blocco automatico parte anche se la WebView non
+                    // segnala la finestra nascosta.
+                    let _ = window.emit("window-hidden", ());
                 }
             }
         });
@@ -1966,6 +1975,14 @@ pub fn run() {
             node_import_device_link,
             device_link_preview,
             account_logout,
+            app_lock::app_lock_status,
+            app_lock::app_lock_lock,
+            app_lock::app_lock_set_pin,
+            app_lock::app_lock_disable,
+            app_lock::app_lock_set_duress,
+            app_lock::app_lock_set_options,
+            app_lock::app_lock_unlock,
+            app_lock::app_lock_unlock_biometric,
             node_revoke_device,
             node_create_recovery_code,
             node_recover_account,
@@ -2092,6 +2109,7 @@ mod tests {
             "identity.v1.enc",
             "profile.json",
             "profile-avatar.png",
+            "app-lock.json",
             "autostart.init",
         ] {
             std::fs::write(data_dir.join(file), b"x").unwrap();
