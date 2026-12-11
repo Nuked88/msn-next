@@ -60,7 +60,7 @@ jobs:
     if: ${{ !inputs.android_only }}
     strategy:
       fail-fast: false
-      # I tre job girano in parallelo: nessuno tocca latest.json, che viene
+      # I job girano in parallelo: nessuno tocca latest.json, che viene
       # scritto una volta sola dal job publish.
       matrix:
         include:
@@ -78,6 +78,18 @@ jobs:
             files: |
               target/release/bundle/deb/*.deb
               target/release/bundle/appimage/*.AppImage
+          # Runner ARM nativo di GitHub (gratis sui repo pubblici): niente
+          # cross-compilazione. Stessa Ubuntu del job x64 per la compatibilità glibc.
+          - name: Linux ARM64
+            os: ubuntu-22.04-arm
+            artifact: linux-arm64
+            rust-targets: ''
+            bundles: --bundles deb,appimage
+            # Se fallisce non blocca la release: publish salta solo le voci ARM.
+            optional: true
+            files: |
+              target/release/bundle/deb/*.deb
+              target/release/bundle/appimage/*.AppImage
           - name: macOS Universal
             os: macos-latest
             artifact: macos-universal
@@ -87,6 +99,7 @@ jobs:
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    continue-on-error: ${{ matrix.optional || false }}
 
     steps:
       - name: Checkout
@@ -337,6 +350,15 @@ jobs:
               "darwin-aarch64-app": mac,
               "darwin-x86_64-app": mac,
           }
+          # Linux ARM64: job opzionale, le voci ci sono solo se è andato a buon fine.
+          arm_appimage = f"msnnext_{version}_aarch64.AppImage"
+          arm_deb = f"msnnext_{version}_arm64.deb"
+          if arm_appimage + ".sig" in assets and arm_deb + ".sig" in assets:
+              platforms["linux-aarch64"] = entry(arm_appimage)
+              platforms["linux-aarch64-appimage"] = entry(arm_appimage)
+              platforms["linux-aarch64-deb"] = entry(arm_deb)
+          else:
+              print("::warning::bundle Linux ARM64 mancanti: niente aggiornamento per linux-aarch64")
           # APK Android: l'app lo trova con il target android-aarch64.
           apk = f"msnnext_{version}_android-arm64.apk"
           if apk in assets and apk + ".sig" in assets:
