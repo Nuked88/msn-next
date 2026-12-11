@@ -193,11 +193,29 @@ mod android {
 
     pub fn open_installer(env: &mut JNIEnv, activity: &JObject, path: &str) -> Result<(), String> {
         let result = start(env, activity, path);
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_describe();
-            let _ = env.exception_clear();
+        // Una JavaException di jni dice solo "JavaException was thrown": il
+        // messaggio utile è nell'eccezione Java pendente.
+        let java_error = pending_exception(env);
+        result.map_err(|error| {
+            let detail = java_error.unwrap_or_else(|| error.to_string());
+            format!("installer could not be opened: {detail}")
+        })
+    }
+
+    fn pending_exception(env: &mut JNIEnv) -> Option<String> {
+        if !env.exception_check().unwrap_or(false) {
+            return None;
         }
-        result.map_err(|error| format!("installer could not be opened: {error}"))
+        let throwable = env.exception_occurred().ok();
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+        let throwable = throwable?;
+        let text = env
+            .call_method(&throwable, "toString", "()Ljava/lang/String;", &[])
+            .and_then(|value| value.l())
+            .ok()?;
+        let text: String = env.get_string(&JString::from(text)).ok()?.into();
+        Some(text)
     }
 
     fn start(env: &mut JNIEnv, activity: &JObject, path: &str) -> jni::errors::Result<()> {

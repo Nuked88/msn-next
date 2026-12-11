@@ -4,6 +4,9 @@
 #   sull'APK di aggiornamento scaricato dall'app;
 # - cache-path nel FileProvider del template, perché l'APK scaricato sta
 #   nella cache dell'app;
+# - regola R8 che tiene FileProvider.getUriForFile: nella build release il
+#   minify lascia solo il costruttore (lo chiama solo il manifest) e la
+#   chiamata via JNI da android_update.rs falliva con NoSuchMethodError;
 # - niente backup: l'identità e la cronologia non devono finire nel backup
 #   automatico di Google né nei trasferimenti tra dispositivi.
 # Idempotente: si può rilanciare dopo ogni `android init`.
@@ -16,6 +19,7 @@ MAIN="$PROJECT/app/src/main"
 MANIFEST="$MAIN/AndroidManifest.xml"
 PATHS="$MAIN/res/xml/file_paths.xml"
 EXTRACTION="$MAIN/res/xml/data_extraction_rules.xml"
+PROGUARD="$PROJECT/app/proguard-rules.pro"
 
 if [[ ! -f "$MANIFEST" ]]; then
   echo "AndroidManifest.xml non trovato in $MAIN (lancia prima 'tauri android init')" >&2
@@ -45,6 +49,15 @@ if [[ ! -f "$PATHS" ]]; then
 XML
 elif ! grep -q '<cache-path' "$PATHS"; then
   perl -0pi -e 's|</paths>|    <cache-path name="msnnext_cache" path="." />\n</paths>|' "$PATHS"
+fi
+
+# Chiamato solo via JNI (android_update.rs): R8 non lo vede e lo toglierebbe.
+if ! grep -q 'msnnext: FileProvider' "$PROGUARD" 2>/dev/null; then
+  cat >> "$PROGUARD" <<'PRO'
+
+# msnnext: FileProvider.getUriForFile is called from Rust over JNI.
+-keep class androidx.core.content.FileProvider { public static *** getUriForFile(...); }
+PRO
 fi
 
 # Backup disattivato: allowBackup copre Android <= 11, le regole di estrazione
