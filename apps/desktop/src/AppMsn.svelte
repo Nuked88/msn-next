@@ -2779,7 +2779,7 @@
         {#if newChatMenuOpen}
           <button class="context-scrim" aria-label={$t('ctx.close')} onclick={() => newChatMenuOpen = false}></button>
           <div class="popup-menu new-chat-menu" role="menu">
-            <button role="menuitem" onclick={() => { newChatMenuOpen = false; openContacts() }}><UserRoundPlus size={15} />{$t('roster.footer.add')}</button>
+            <button role="menuitem" onclick={() => { newChatMenuOpen = false; openContacts() }}><UserRoundPlus size={15} />{$t('roster.empty.add')}</button>
             <button role="menuitem" onclick={() => { newChatMenuOpen = false; openGroupCreation() }}><UsersRound size={15} />{$t('roster.footer.newGroup')}</button>
           </div>
         {/if}
