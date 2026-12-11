@@ -38,7 +38,9 @@
     Link2,
     LogOut,
     LockKeyhole,
-    Menu,
+    ArrowLeft,
+    SquarePen,
+    CheckCheck,
     MessageCircleMore,
     Minus,
     Monitor,
@@ -492,6 +494,11 @@
   const MAX_INLINE_PREVIEWS = 60
   let attachmentPreviews: Record<string, string> = {}
   let rosterOpen = false
+  // Navigazione mobile "lista prima": la lista chat è la schermata principale,
+  // una conversazione si apre a tutto schermo e il tasto indietro torna alla lista.
+  let mobileChatOpen = false
+  let newChatMenuOpen = false
+  let rosterFilter: 'all' | 'online' | 'groups' = 'all'
   let linkRequested = false
   let toastText = ''
   let contactRequests: { peerId: string; name: string; fingerprint: string; viaInvite: boolean }[] = []
@@ -538,6 +545,36 @@
   $: onlineContacts = visibleContacts.filter((contact) => contact.online)
   $: offlineContacts = visibleContacts.filter((contact) => !contact.online)
   $: sortedContacts = [...visibleContacts].sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name))
+  $: rosterItems = ((): RosterItem[] => {
+    void $t; void notificationMutes; void contacts
+    const query = searchQuery.trim().toLocaleLowerCase()
+    const items: RosterItem[] = []
+    if (rosterFilter !== 'online') {
+      for (const group of chatGroups) {
+        if (query && !group.name.toLocaleLowerCase().includes(query)) continue
+        const key = groupConversationKey(group.id)
+        const last = conversations[key]?.at(-1)
+        items.push({
+          key, kind: 'group', name: group.name, group,
+          preview: messagePreview(last, true) || $t('roster.participants', { count: group.members.length }),
+          lastMs: last?.timestampMs || 0, unread: group.unread, muted: isConversationMuted(key), online: true,
+        })
+      }
+    }
+    if (rosterFilter !== 'groups') {
+      for (const contact of visibleContacts) {
+        if (rosterFilter === 'online' && !contact.online) continue
+        const last = conversations[contact.peerId]?.at(-1)
+        items.push({
+          key: contact.peerId, kind: 'contact', name: contact.name, contact,
+          preview: messagePreview(last, false) || contactSubtitle(contact),
+          lastMs: last?.timestampMs || 0, unread: contact.unread,
+          muted: isConversationMuted(peerConversationKey(contact.peerId)), online: contact.online,
+        })
+      }
+    }
+    return items.sort((a, b) => b.lastMs - a.lastMs || Number(b.online) - Number(a.online) || a.name.localeCompare(b.name))
+  })()
   $: groupOnline = activeGroup?.members.filter((id) =>
     id !== peerId
     && !memberBan(activeGroup, id)
@@ -562,6 +599,9 @@
     }
     media.addEventListener('change', syncSystemTheme)
     applyTheme()
+    // Tasto indietro Android / gesto: chiude la chat e torna alla lista.
+    const onPopState = () => { mobileChatOpen = false; detailsOpen = false }
+    window.addEventListener('popstate', onPopState)
 
     let unlisten: UnlistenFn | undefined
     let unlistenDrop: UnlistenFn | undefined
@@ -631,6 +671,7 @@
     }).then((stop) => unlistenDrop = stop)
 
     return () => {
+      window.removeEventListener('popstate', onPopState)
       unlisten?.()
       unlistenDrop?.()
       unlistenFocus?.()
@@ -1399,6 +1440,7 @@
       senderPeerId: message.senderPeerId,
       attachmentId: message.attachmentId,
       attachmentMime: message.attachmentMime,
+      timestampMs: message.timestampMs,
       time: new Intl.DateTimeFormat('it', {
         hour: '2-digit',
         minute: '2-digit',
@@ -1475,7 +1517,20 @@
     }
   }
 
+  function openMobileChat() {
+    if (mobileChatOpen) return
+    mobileChatOpen = true
+    if (isMobile && typeof history !== 'undefined') history.pushState({ msnnextChat: true }, '')
+  }
+
+  function closeMobileChat() {
+    if (!mobileChatOpen) return
+    if (isMobile && history.state?.msnnextChat) history.back()
+    else mobileChatOpen = false
+  }
+
   function selectContact(id: string) {
+    openMobileChat()
     selectedPeerId = id
     selectedGroupId = ''
     contactName = contacts.find((contact) => contact.peerId === id)?.name || ''
@@ -1489,6 +1544,7 @@
   }
 
   function selectGroup(id: string) {
+    openMobileChat()
     selectedGroupId = id
     selectedPeerId = ''
     detailsOpen = false
@@ -1611,6 +1667,55 @@
       contactNamePeer = activeContact.peerId
     }
     detailsOpen = !detailsOpen
+  }
+
+  type RosterItem = {
+    key: string
+    kind: 'contact' | 'group'
+    name: string
+    preview: string
+    lastMs: number
+    unread: number
+    muted: boolean
+    online: boolean
+    contact?: Contact
+    group?: GroupChat
+  }
+
+  function messagePreview(last: ChatMessage | undefined, group: boolean): string {
+    if (!last) return ''
+    const prefix = last.mine ? `${$t('roster.you')}: ` : group && last.senderPeerId ? `${memberName(last.senderPeerId)}: ` : ''
+    if (last.deleted) return prefix + (last.mine ? $t('msg.deletedByYou') : $t('msg.deletedMessage'))
+    if (last.kind === 'nudge') return $t('subtitle.nudge')
+    if (last.kind === 'file') return `${prefix}📎 ${last.body}`
+    return prefix + last.body
+  }
+
+  function shortTime(ms: number): string {
+    if (!ms) return ''
+    const date = new Date(ms)
+    const now = new Date()
+    const day = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+    const diff = Math.round((day(now) - day(date)) / 86400000)
+    if (diff === 0) return date.toLocaleTimeString($locale, { hour: '2-digit', minute: '2-digit' })
+    if (diff === 1) return $t('time.yesterday')
+    if (diff < 7) return date.toLocaleDateString($locale, { weekday: 'short' })
+    return date.toLocaleDateString($locale, { day: '2-digit', month: '2-digit' })
+  }
+
+  function dayLabel(ms: number): string {
+    const date = new Date(ms)
+    const now = new Date()
+    const day = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+    const diff = Math.round((day(now) - day(date)) / 86400000)
+    if (diff === 0) return $t('time.today')
+    if (diff === 1) return $t('time.yesterday')
+    return date.toLocaleDateString($locale, { weekday: 'long', day: 'numeric', month: 'long', year: date.getFullYear() === now.getFullYear() ? undefined : 'numeric' })
+  }
+
+  function sameDay(a?: number, b?: number) {
+    if (!a || !b) return true
+    return new Date(a).toDateString() === new Date(b).toDateString()
   }
 
   function contactSubtitle(contact: Contact) {
@@ -2613,7 +2718,7 @@
   }
 </script>
 
-<main class:details-open={detailsOpen} class:roster-open={rosterOpen} class="app-frame">
+<main class:details-open={detailsOpen} class:roster-open={rosterOpen} class:mobile-chat-open={mobileChatOpen} class="app-frame">
   <!-- svelte-ignore a11y_no_static_element_interactions -- native window drag has keyboard-accessible controls beside it -->
   <header class="app-titlebar" onmousedown={dragWindow} ondblclick={maximizeWindow}>
     <div class="wordmark" aria-label="msnnext">
@@ -2662,9 +2767,22 @@
           <strong>{displayName}</strong>
           <span>{running ? $t(`status.${presenceStatus}`) : $t('profile.offline')}</span>
         </div>
+        {#if updateCandidate}
+          <button class="roster-update" aria-label={$t('update.install', { version: updateCandidate.version })} title={$t('update.install', { version: updateCandidate.version })} disabled={updateStatus === 'downloading' || updateStatus === 'installing'} onclick={installUpdate}><Download size={17} /></button>
+        {/if}
+        <button class="new-chat-button" aria-label={$t('roster.newChat')} title={$t('roster.newChat')} aria-haspopup="menu" aria-expanded={newChatMenuOpen} onclick={() => newChatMenuOpen = !newChatMenuOpen}>
+          <SquarePen size={17} />
+        </button>
         <button aria-label={$t('settings.open')} title={$t('settings.open')} onclick={() => openSettings()}>
           <Settings size={17} />
         </button>
+        {#if newChatMenuOpen}
+          <button class="context-scrim" aria-label={$t('ctx.close')} onclick={() => newChatMenuOpen = false}></button>
+          <div class="popup-menu new-chat-menu" role="menu">
+            <button role="menuitem" onclick={() => { newChatMenuOpen = false; openContacts() }}><UserRoundPlus size={15} />{$t('roster.footer.add')}</button>
+            <button role="menuitem" onclick={() => { newChatMenuOpen = false; openGroupCreation() }}><UsersRound size={15} />{$t('roster.footer.newGroup')}</button>
+          </div>
+        {/if}
         {#if statusMenuOpen}
           <button class="context-scrim" aria-label={$t('ctx.close')} onclick={() => statusMenuOpen = false}></button>
           <div class="popup-menu status-menu" role="menu">
@@ -2687,27 +2805,30 @@
           <span>{$t('roster.search')}</span>
           <input bind:value={searchQuery} aria-label={$t('roster.search')} placeholder={$t('roster.searchPlaceholder')} />
         </label>
-        <button class="add-contact" aria-label={$t('roster.add')} title={$t('roster.add')} onclick={openContacts}>
-          <UserRoundPlus size={18} />
-        </button>
+      </div>
+
+      <div class="roster-filters" role="tablist" aria-label={$t('roster.filter')}>
+        <button role="tab" aria-selected={rosterFilter === 'all'} class:active={rosterFilter === 'all'} onclick={() => rosterFilter = 'all'}>{$t('roster.filter.all')}</button>
+        <button role="tab" aria-selected={rosterFilter === 'online'} class:active={rosterFilter === 'online'} onclick={() => rosterFilter = 'online'}>{$t('roster.filter.online')} <small>{onlineContacts.length}</small></button>
+        {#if chatGroups.length}<button role="tab" aria-selected={rosterFilter === 'groups'} class:active={rosterFilter === 'groups'} onclick={() => rosterFilter = 'groups'}>{$t('roster.filter.groups')}</button>{/if}
       </div>
 
       <section class="contact-list" aria-label={$t('roster.contacts')}>
-        {#if chatGroups.length}
-          <div class="roster-section-label">{$t('roster.groupChats')}</div>
-          {#each chatGroups as group (group.id)}
-            <button class:active={group.id === selectedGroupId} class="contact-row group-chat-row" oncontextmenu={(event) => showGroupMenu(event, group)} onclick={() => selectGroup(group.id)}>
-              <span class="group-chat-avatar"><UsersRound size={18} /></span>
-              <span class="contact-copy"><strong>{group.name}</strong><small>{$t('roster.participants', { count: group.members.length })}</small></span>
-              <span class="roster-indicators">{#if isConversationMuted(groupConversationKey(group.id))}<BellOff class="muted-conversation" size={13} />{/if}{#if group.unread}<b class="unread">{group.unread}</b>{/if}</span>
+        {#each rosterItems as item (item.key)}
+          {#if item.group}
+            {@const group = item.group}
+            <button class:active={group.id === selectedGroupId} class:has-unread={item.unread > 0} class="contact-row group-chat-row" oncontextmenu={(event) => showGroupMenu(event, group)} onclick={() => selectGroup(group.id)}>
+              <span class="avatar-shell contact-avatar group-chat-avatar"><UsersRound size={18} /></span>
+              <span class="contact-copy">
+                <span class="row-top"><strong>{item.name}</strong><time>{shortTime(item.lastMs)}</time></span>
+                <span class="row-bottom"><small>{item.preview}</small><span class="roster-indicators">{#if item.muted}<BellOff class="muted-conversation" size={13} />{/if}{#if item.unread}<b class="unread">{item.unread}</b>{/if}</span></span>
+              </span>
             </button>
-          {/each}
-        {/if}
-        {#if visibleContacts.length}
-          <div class="roster-section-label">{$t('roster.contacts')}</div>
-          {#each sortedContacts as contact (contact.peerId)}
+          {:else if item.contact}
+            {@const contact = item.contact}
             <button
               class:active={contact.peerId === selectedPeerId}
+              class:has-unread={item.unread > 0}
               class="contact-row"
               oncontextmenu={(event) => showContactMenu(event, contact)}
               onclick={() => selectContact(contact.peerId)}
@@ -2716,30 +2837,30 @@
                 {#if contactAvatars[contact.peerId]}<img src={contactAvatars[contact.peerId]} alt="" />{:else}<span>{contact.name.slice(0, 1).toUpperCase()}</span>{/if}
                 <i class:online={contact.online} data-status={contact.online ? (contactStatuses[contact.peerId] || 'online') : 'offline'}></i>
               </span>
-              <span class="contact-copy"><strong>{contact.name}</strong><small>{contactSubtitle(contact)}</small></span>
-              <span class="roster-indicators">{#if isConversationMuted(peerConversationKey(contact.peerId))}<BellOff class="muted-conversation" size={13} />{/if}{#if contact.unread}<b class="unread">{contact.unread}</b>{/if}</span>
+              <span class="contact-copy">
+                <span class="row-top"><strong>{contact.name}</strong><time>{shortTime(item.lastMs)}</time></span>
+                <span class="row-bottom"><small>{item.preview}</small><span class="roster-indicators">{#if item.muted}<BellOff class="muted-conversation" size={13} />{/if}{#if item.unread}<b class="unread">{item.unread}</b>{/if}</span></span>
+              </span>
             </button>
-          {/each}
-        {:else if contacts.length && !chatGroups.length}
-          <div class="empty-contacts compact">
-            <strong>{$t('roster.noResults.title')}</strong>
-            <p>{$t('roster.noResults.body')}</p>
-          </div>
-        {:else if !chatGroups.length}
-          <div class="empty-contacts">
-            <span class="empty-people" aria-hidden="true"><i></i><i></i></span>
-            <strong>{$t('roster.empty.title')}</strong>
-            <p>{$t('roster.empty.body')}</p>
-            <button onclick={openContacts}><Plus size={15} /> {$t('roster.empty.add')}</button>
-          </div>
-        {/if}
+          {/if}
+        {:else}
+          {#if contacts.length || chatGroups.length}
+            <div class="empty-contacts compact">
+              <strong>{$t('roster.noResults.title')}</strong>
+              <p>{$t('roster.noResults.body')}</p>
+            </div>
+          {:else}
+            <div class="empty-contacts">
+              <span class="empty-people" aria-hidden="true"><i></i><i></i></span>
+              <strong>{$t('roster.empty.title')}</strong>
+              <p>{$t('roster.empty.body')}</p>
+              <button onclick={openContacts}><Plus size={15} /> {$t('roster.empty.add')}</button>
+            </div>
+          {/if}
+        {/each}
       </section>
 
-      <footer class="roster-footer">
-        <button class="icon-only" aria-label={$t('roster.footer.add')} title={$t('roster.footer.add')} onclick={openContacts}><UserRoundPlus size={17} /></button>
-        <button class="icon-only" aria-label={$t('roster.footer.newGroup')} title={$t('roster.footer.newGroup')} onclick={openGroupCreation}><UsersRound size={17} /></button>
-        <span>{$t('roster.online', { count: onlineContacts.length })}</span>
-      </footer>
+      <button class="new-chat-fab" aria-label={$t('roster.newChat')} title={$t('roster.newChat')} onclick={() => newChatMenuOpen = !newChatMenuOpen}><SquarePen size={20} /></button>
     </aside>
 
     <button class="roster-scrim" aria-label={$t('conv.closeList')} onclick={() => rosterOpen = false}></button>
@@ -2747,8 +2868,8 @@
     <section class="conversation">
       <header class="conversation-header">
         <div class="conversation-person">
-          <button class="mobile-roster-button" aria-label={$t('conv.openList')} onclick={() => rosterOpen = true}>
-            <Menu size={19} />
+          <button class="mobile-roster-button" aria-label={$t('conv.openList')} onclick={closeMobileChat}>
+            <ArrowLeft size={20} />
           </button>
           <div class="avatar-shell large">
             {#if activeGroup}<UsersRound size={20} />{:else if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase() || '?'}</span>{/if}
@@ -2809,44 +2930,52 @@
               <div class="session-start"><span>{$t('msg.sessionStart')}</span></div>
             {/if}
             {#each messages as message, index (message.id)}
+              {@const prev = messages[index - 1]}
+              {#if message.timestampMs && (!prev || !sameDay(prev.timestampMs, message.timestampMs))}
+                <div class="day-separator"><span>{dayLabel(message.timestampMs)}</span></div>
+              {/if}
               {#if message.kind === 'nudge'}
-                <div class="nudge-message">
-                  <span><Zap size={18} /></span>
+                <div class="nudge-message" class:mine={message.mine}>
+                  <span><Zap size={16} /></span>
                   <p><strong>{message.mine ? $t('msg.youNudged') : $t('msg.contactNudged', { name: activeContact?.name || $t('msg.aContact') })}</strong><small>{$t('msg.nudgeShake')}</small></p>
                   <time>{message.time}</time>
                 </div>
               {:else}
-                {@const prev = messages[index - 1]}
-                {@const sameSender = !!prev && prev.kind !== 'nudge' && prev.mine === message.mine && (prev.senderPeerId || '') === (message.senderPeerId || '')}
-                <article class:mine={message.mine} class:file-message={message.kind === 'file'} class:deleted={message.deleted} class:continued={sameSender} class="message-line" oncontextmenu={(event) => openMessageMenu(event, message)}>
-                  <header>
-                    {#if !sameSender}<strong>{senderName(message)}</strong>{/if}
-                    <time>{message.time}</time>
-                    {#if message.relayed}<span class="relayed-badge" title={$t('msg.relayedHint')}><Share2 size={11} /></span>{/if}
-                    {#if message.failed}<span class="failed-badge" title={$t('msg.notDeliveredHint')}><TriangleAlert size={11} /> {$t('msg.notDelivered')}</span>{/if}
-                  </header>
-                  {#if message.deleted}
-                    <p class="deleted-message"><Trash2 size={13} /> {message.mine ? $t('msg.deletedByYou') : $t('msg.deletedMessage')}</p>
-                  {:else if message.kind === 'file'}
-                    {@const transfer = message.mine || !message.attachmentId ? undefined : attachmentStates[message.attachmentId]}
-                    <button class="file-line" class:receiving={transfer === 'receiving'} disabled={!message.attachmentId || transfer === 'receiving' || transfer === 'failed'} onclick={() => openAttachment(message)}>
-                      {#if message.attachmentId && attachmentPreviews[message.attachmentId]}
-                        <img src={attachmentPreviews[message.attachmentId]} alt={message.body} />
-                      {:else}<Paperclip size={17} />{/if}
-                      <span><b>{transfer === 'receiving' ? $t('msg.fileReceiving') : transfer === 'failed' ? $t('msg.fileNotReceived') : message.attachmentMime?.startsWith('image/') ? (message.mine ? $t('msg.imageSent') : $t('msg.imageReceived')) : (message.mine ? $t('msg.fileSent') : $t('msg.fileReceived'))}</b><small>{message.body}</small></span>
-                      {#if message.attachmentId && transfer !== 'receiving' && transfer !== 'failed'}<ExternalLink size={14} />{/if}
-                    </button>
-                  {:else}
-                    <p>
-                      {#each messageParts(message, [...customEmoticons, ...offeredEmoticons]) as part}
-                        {#if part.custom}
-                          <img class="custom-inline-emoticon" src={part.custom.dataUrl} alt={part.custom.name} title={`${part.custom.name} (${part.custom.trigger})`} />
-                        {:else if part.emoticon}
-                          <span class="inline-emoticon" title={`${part.emoticon.label} (${part.emoticon.shortcut})`}>{part.emoticon.glyph}</span>
-                        {:else}{part.text}{/if}
-                      {/each}
-                    </p>
-                  {/if}
+                {@const sameSender = !!prev && prev.kind !== 'nudge' && prev.mine === message.mine && (prev.senderPeerId || '') === (message.senderPeerId || '') && sameDay(prev.timestampMs, message.timestampMs)}
+                {@const next = messages[index + 1]}
+                {@const lastOfRun = !next || next.kind === 'nudge' || next.mine !== message.mine || (next.senderPeerId || '') !== (message.senderPeerId || '') || !sameDay(next.timestampMs, message.timestampMs)}
+                <article class:mine={message.mine} class:file-message={message.kind === 'file'} class:deleted={message.deleted} class:continued={sameSender} class:last-of-run={lastOfRun} class="message-line" oncontextmenu={(event) => openMessageMenu(event, message)}>
+                  {#if activeGroup && !message.mine && !sameSender}<strong class="message-sender">{senderName(message)}</strong>{/if}
+                  <div class="bubble">
+                    {#if message.deleted}
+                      <p class="deleted-message"><Trash2 size={13} /> {message.mine ? $t('msg.deletedByYou') : $t('msg.deletedMessage')}</p>
+                    {:else if message.kind === 'file'}
+                      {@const transfer = message.mine || !message.attachmentId ? undefined : attachmentStates[message.attachmentId]}
+                      <button class="file-line" class:receiving={transfer === 'receiving'} class:has-preview={!!(message.attachmentId && attachmentPreviews[message.attachmentId])} disabled={!message.attachmentId || transfer === 'receiving' || transfer === 'failed'} onclick={() => openAttachment(message)}>
+                        {#if message.attachmentId && attachmentPreviews[message.attachmentId]}
+                          <img src={attachmentPreviews[message.attachmentId]} alt={message.body} />
+                        {:else}<span class="file-icon"><Paperclip size={17} /></span>{/if}
+                        <span><b>{transfer === 'receiving' ? $t('msg.fileReceiving') : transfer === 'failed' ? $t('msg.fileNotReceived') : message.attachmentMime?.startsWith('image/') ? (message.mine ? $t('msg.imageSent') : $t('msg.imageReceived')) : (message.mine ? $t('msg.fileSent') : $t('msg.fileReceived'))}</b><small>{message.body}</small></span>
+                        {#if message.attachmentId && transfer !== 'receiving' && transfer !== 'failed'}<ExternalLink size={14} />{/if}
+                      </button>
+                    {:else}
+                      <p>
+                        {#each messageParts(message, [...customEmoticons, ...offeredEmoticons]) as part}
+                          {#if part.custom}
+                            <img class="custom-inline-emoticon" src={part.custom.dataUrl} alt={part.custom.name} title={`${part.custom.name} (${part.custom.trigger})`} />
+                          {:else if part.emoticon}
+                            <span class="inline-emoticon" title={`${part.emoticon.label} (${part.emoticon.shortcut})`}>{part.emoticon.glyph}</span>
+                          {:else}{part.text}{/if}
+                        {/each}
+                      </p>
+                    {/if}
+                    <span class="message-meta">
+                      {#if message.relayed}<span class="relayed-badge" title={$t('msg.relayedHint')}><Share2 size={11} /></span>{/if}
+                      <time>{message.time}</time>
+                      {#if message.mine && !message.failed && !message.deleted}<CheckCheck class="sent-check" size={13} />{/if}
+                    </span>
+                  </div>
+                  {#if message.failed}<span class="failed-badge" title={$t('msg.notDeliveredHint')}><TriangleAlert size={11} /> {$t('msg.notDelivered')}</span>{/if}
                 </article>
               {/if}
             {/each}
@@ -2988,43 +3117,46 @@
           </div>
         {/if}
 
-        <div class="chat-toolbar" aria-label={$t('toolbar.label')}>
-          <button class:active={emojiOpen} disabled={!canSend} onclick={() => emojiOpen = !emojiOpen}><Smile size={18} /><span>{$t('toolbar.emoticon')}</span></button>
-          <button class="nudge-tool" disabled={!ready || !!activeGroup} onclick={sendNudge}><Zap size={18} /><span>{$t('composer.nudge')}</span></button>
-          <button disabled={!canSend || fileSending} onclick={chooseFile}><Paperclip size={18} /><span>{fileSending ? $t('composer.sending') : $t('composer.sendFile')}</span></button>
-          {#if fileSending}<button class="danger-item" onclick={cancelFileTransfers}><X size={18} /><span>{$t('composer.cancel')}</span></button>{/if}
-        </div>
-        {#if fileSending && transferFilename}
-          <div class="transfer-progress"><span>{transferFilename}</span><progress max="100" value={transferProgress}></progress><strong>{transferProgress}%</strong></div>
+        {#if fileSending}
+          <div class="transfer-progress">
+            <span>{transferFilename || $t('composer.sending')}</span>
+            <progress max="100" value={transferProgress}></progress><strong>{transferProgress}%</strong>
+            <button class="transfer-cancel" aria-label={$t('composer.cancel')} title={$t('composer.cancel')} onclick={cancelFileTransfers}><X size={15} /></button>
+          </div>
         {/if}
         <form class="composer" onsubmit={(event) => { event.preventDefault(); void sendMessage() }}>
-          <div
-            bind:this={messageEditor}
-            class="message-editor"
-            class:disabled={!canSend}
-            contenteditable={canSend}
-            role="textbox"
-            tabindex={canSend ? 0 : -1}
-            aria-label={$t('composer.message')}
-            aria-multiline="true"
-            aria-disabled={!canSend}
-            data-placeholder={!groupCanSend ? $t('composer.cantWrite') : ready ? $t('composer.writeTo', { name: activeGroup?.name || activeContact?.name || '' }) : relayAvailable ? $t('composer.relayHint') : activeGroup ? $t('composer.noParticipants') : activeContact ? $t('composer.contactUnavailable') : $t('composer.chooseConv')}
-            oninput={syncDraft}
-            onpaste={pasteDraft}
-            ondrop={(event) => event.preventDefault()}
-            oncompositionstart={() => composing = true}
-            oncompositionend={() => composing = false}
-            onkeydown={(event) => {
-              if (event.key === 'Enter' && !composing && !event.isComposing) {
-                event.preventDefault()
-                if (event.shiftKey) {
-                  insertAtDraftCaret('\n')
-                  syncDraft()
-                } else void sendMessage()
-              }
-            }}
-          ></div>
-          <button type="submit" class="send-button" disabled={!canSend || !messageText.trim()}><Send size={17} /> {$t('composer.send')}</button>
+          <div class="composer-field" class:disabled={!canSend}>
+            <button type="button" class="composer-tool" class:active={emojiOpen} disabled={!canSend} aria-label={$t('toolbar.emoticon')} title={$t('toolbar.emoticon')} onclick={() => emojiOpen = !emojiOpen}><Smile size={20} /></button>
+            <div
+              bind:this={messageEditor}
+              class="message-editor"
+              class:disabled={!canSend}
+              contenteditable={canSend}
+              role="textbox"
+              tabindex={canSend ? 0 : -1}
+              aria-label={$t('composer.message')}
+              aria-multiline="true"
+              aria-disabled={!canSend}
+              data-placeholder={!groupCanSend ? $t('composer.cantWrite') : ready ? $t('composer.writeTo', { name: activeGroup?.name || activeContact?.name || '' }) : relayAvailable ? $t('composer.relayHint') : activeGroup ? $t('composer.noParticipants') : activeContact ? $t('composer.contactUnavailable') : $t('composer.chooseConv')}
+              oninput={syncDraft}
+              onpaste={pasteDraft}
+              ondrop={(event) => event.preventDefault()}
+              oncompositionstart={() => composing = true}
+              oncompositionend={() => composing = false}
+              onkeydown={(event) => {
+                if (event.key === 'Enter' && !composing && !event.isComposing) {
+                  event.preventDefault()
+                  if (event.shiftKey) {
+                    insertAtDraftCaret('\n')
+                    syncDraft()
+                  } else void sendMessage()
+                }
+              }}
+            ></div>
+            <button type="button" class="composer-tool nudge-tool" disabled={!ready || !!activeGroup} aria-label={$t('composer.nudge')} title={$t('composer.nudge')} onclick={sendNudge}><Zap size={19} /></button>
+            <button type="button" class="composer-tool" disabled={!canSend || fileSending} aria-label={$t('composer.sendFile')} title={$t('composer.sendFile')} onclick={chooseFile}><Paperclip size={19} /></button>
+          </div>
+          <button type="submit" class="send-button" disabled={!canSend || !messageText.trim()} aria-label={$t('composer.send')} title={$t('composer.send')}><Send size={18} /></button>
         </form>
         <small class="composer-hint">{$t('composer.hint')}</small>
       </footer>

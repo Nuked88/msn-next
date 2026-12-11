@@ -504,5 +504,13 @@
   "recovery.recover.action": "Take back the account with the code",
   "recovery.recover.title": "Take back the account on this device?",
   "recovery.recover.body": "This device becomes the only valid one of your account: every device linked before is excluded and your contacts will move to this one.",
-  "recovery.recover.confirm": "Take back account"
+  "recovery.recover.confirm": "Take back account",
+  "roster.you": "You",
+  "roster.filter": "Filter chats",
+  "roster.filter.all": "All",
+  "roster.filter.online": "Online",
+  "roster.filter.groups": "Groups",
+  "roster.newChat": "New chat",
+  "time.today": "Today",
+  "time.yesterday": "Yesterday"
 }

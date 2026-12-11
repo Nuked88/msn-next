@@ -504,5 +504,13 @@
   "recovery.recover.action": "Riprendi account con il codice",
   "recovery.recover.title": "Riprendere l'account su questo dispositivo?",
   "recovery.recover.body": "Questo dispositivo diventa l'unico valido del tuo account: tutti quelli collegati prima vengono esclusi e i tuoi contatti passeranno a questo.",
-  "recovery.recover.confirm": "Riprendi account"
+  "recovery.recover.confirm": "Riprendi account",
+  "roster.you": "Tu",
+  "roster.filter": "Filtra le chat",
+  "roster.filter.all": "Tutte",
+  "roster.filter.online": "Online",
+  "roster.filter.groups": "Gruppi",
+  "roster.newChat": "Nuova chat",
+  "time.today": "Oggi",
+  "time.yesterday": "Ieri"
 }
