@@ -4149,5 +4149,7 @@ span.draft-emoticon { width: auto; font-size: 1.2em; }
   position: fixed;
   inset: 0;
   z-index: 10000;
-  background: var(--app-bg);
+  background:
+    radial-gradient(120% 80% at 50% 0%, color-mix(in srgb, var(--blue) 22%, transparent), transparent 70%),
+    var(--app-bg);
 }

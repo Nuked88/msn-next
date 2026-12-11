@@ -7,7 +7,8 @@
 //! Il PIN di emergenza sblocca in apparenza come quello normale, ma prima
 //! cancella l'account da questo dispositivo (come "Disconnetti") e ne crea uno
 //! nuovo con qualche chat finta. Ogni tentativo calcola sempre entrambi gli
-//! hash, così il tempo di verifica non dice quale PIN è stato inserito.
+//! hash e dura almeno `MIN_UNLOCK_TIME`, così il tempo non dice quale PIN è
+//! stato inserito.
 //!
 //! Limite noto: è un blocco dell'interfaccia. Chi ha accesso ai file dell'app
 //! e alle chiavi del sistema non passa da qui; la cronologia resta comunque
@@ -33,8 +34,10 @@ const MAX_PIN_LEN: usize = 12;
 /// Tentativi sbagliati prima che scatti l'attesa.
 const FREE_ATTEMPTS: u32 = 5;
 const MAX_WAIT_MS: u64 = 15 * 60 * 1000;
-/// Durata minima di uno sblocco col PIN, uguale per tutti i percorsi.
-const MIN_UNLOCK_TIME: Duration = Duration::from_millis(700);
+/// Durata di ogni tentativo col PIN, uguale per PIN giusto, sbagliato e di
+/// emergenza: copre la cancellazione dell'account e la creazione delle chat
+/// finte, così dal tempo non si capisce quale PIN è stato inserito.
+const MIN_UNLOCK_TIME: Duration = Duration::from_millis(1500);
 /// Ritardi di blocco automatico accettati (secondi in background).
 const LOCK_AFTER_CHOICES: [u32; 5] = [0, 60, 300, 900, 3600];
 
