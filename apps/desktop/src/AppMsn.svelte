@@ -42,6 +42,8 @@
     LogOut,
     LockKeyhole,
     ArrowLeft,
+    Ellipsis,
+    EllipsisVertical,
     SquarePen,
     CheckCheck,
     MessageCircleMore,
@@ -509,8 +511,12 @@
   // Navigazione mobile "lista prima": la lista chat è la schermata principale,
   // una conversazione si apre a tutto schermo e il tasto indietro torna alla lista.
   let mobileChatOpen = false
+  // Sezioni principali: barra laterale su desktop, barra in basso su mobile.
+  let view: 'chats' | 'contacts' | 'settings' = 'chats'
+  // Su mobile le impostazioni partono dall'elenco delle sezioni.
+  let settingsListOpen = false
   let newChatMenuOpen = false
-  let rosterFilter: 'all' | 'online' | 'groups' = 'all'
+  let rosterFilter: 'all' | 'unread' | 'groups' = 'all'
   let linkRequested = false
   let toastText = ''
   let contactRequests: { peerId: string; name: string; fingerprint: string; viaInvite: boolean }[] = []
@@ -561,7 +567,7 @@
     void $t; void notificationMutes; void contacts
     const query = searchQuery.trim().toLocaleLowerCase()
     const items: RosterItem[] = []
-    if (rosterFilter !== 'online') {
+    {
       for (const group of chatGroups) {
         if (query && !group.name.toLocaleLowerCase().includes(query)) continue
         const key = groupConversationKey(group.id)
@@ -575,7 +581,6 @@
     }
     if (rosterFilter !== 'groups') {
       for (const contact of visibleContacts) {
-        if (rosterFilter === 'online' && !contact.online) continue
         const last = conversations[contact.peerId]?.at(-1)
         items.push({
           key: contact.peerId, kind: 'contact', name: contact.name, contact,
@@ -585,8 +590,12 @@
         })
       }
     }
-    return items.sort((a, b) => b.lastMs - a.lastMs || Number(b.online) - Number(a.online) || a.name.localeCompare(b.name))
+    return items.filter((item) => rosterFilter !== 'unread' || item.unread > 0).sort((a, b) => b.lastMs - a.lastMs || Number(b.online) - Number(a.online) || a.name.localeCompare(b.name))
   })()
+  $: if (!profileOpen && view === 'settings') view = 'chats'
+  $: chatItems = rosterItems.filter((item) => item.lastMs > 0 || item.unread > 0 || item.key === selectedPeerId || item.key === groupConversationKey(selectedGroupId))
+  $: directoryContacts = [...visibleContacts].sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name))
+  $: directoryGroups = chatGroups.filter((group) => group.name.toLocaleLowerCase().includes(searchQuery.trim().toLocaleLowerCase()))
   $: groupOnline = activeGroup?.members.filter((id) =>
     id !== peerId
     && !memberBan(activeGroup, id)
@@ -772,6 +781,29 @@
   function openSettings(section: SettingsSection = 'profile') {
     settingsSection = section
     profileOpen = true
+    view = 'settings'
+    settingsListOpen = false
+  }
+
+  function goTo(next: 'chats' | 'contacts' | 'settings') {
+    statusMenuOpen = false
+    newChatMenuOpen = false
+    if (next === 'settings') {
+      openSettings()
+      settingsListOpen = isMobile
+      return
+    }
+    profileOpen = false
+    view = next
+  }
+
+  function openMenuAt(event: MouseEvent, contact?: Contact, group?: GroupChat) {
+    event.stopPropagation()
+    const target = event.currentTarget as HTMLElement
+    const box = target.getBoundingClientRect()
+    const fake = { preventDefault() {}, clientX: box.right - 200, clientY: box.bottom + 4 } as unknown as MouseEvent
+    if (contact) showContactMenu(fake, contact)
+    else if (group) showGroupMenu(fake, group)
   }
 
   async function checkForUpdates(force: boolean) {
@@ -2852,57 +2884,48 @@
   </header>
 
   <div class="workspace">
+    <nav class="app-nav" aria-label={$t('nav.label')}>
+      <button class:active={view === 'chats'} aria-current={view === 'chats' ? 'page' : undefined} onclick={() => goTo('chats')}>
+        <span class="nav-icon"><MessageCircleMore size={22} />{#if totalUnread}<b class="nav-badge">{totalUnread > 99 ? '99+' : totalUnread}</b>{/if}</span>
+        <small>{$t('nav.chats')}</small>
+      </button>
+      <button class:active={view === 'contacts'} aria-current={view === 'contacts' ? 'page' : undefined} onclick={() => goTo('contacts')}>
+        <span class="nav-icon"><UsersRound size={22} />{#if contactRequests.length}<b class="nav-badge">{contactRequests.length}</b>{/if}</span>
+        <small>{$t('nav.contacts')}</small>
+      </button>
+      <button class:active={view === 'settings'} aria-current={view === 'settings' ? 'page' : undefined} onclick={() => goTo('settings')}>
+        <span class="nav-icon"><Settings size={22} />{#if updateCandidate}<b class="nav-badge dot"></b>{/if}</span>
+        <small>{$t('nav.settings')}</small>
+      </button>
+      <span class="nav-spacer"></span>
+      <button class="nav-me avatar-shell me" style={hue(peerId)} aria-haspopup="menu" aria-expanded={statusMenuOpen} title={`${displayName} · ${running ? $t(`status.${presenceStatus}`) : $t('profile.offline')}`} onclick={() => statusMenuOpen = !statusMenuOpen}>
+        {#if avatarDataUrl}<img src={avatarDataUrl} alt="" />{:else}<span>{displayName.slice(0, 1).toUpperCase()}</span>{/if}
+        <i class:online={running} data-status={running ? presenceStatus : 'offline'}></i>
+      </button>
+    </nav>
+
     <aside class="contacts-pane">
-      <header class="my-profile">
-        <div
-          class="avatar-shell me status-trigger"
-          style={hue(peerId)}
-          data-status={running ? presenceStatus : 'offline'}
-          role="button"
-          tabindex="0"
-          aria-haspopup="menu"
-          aria-expanded={statusMenuOpen}
-          title={$t('status.change')}
-          onclick={() => statusMenuOpen = !statusMenuOpen}
-          onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); statusMenuOpen = !statusMenuOpen } }}
-        >
+      <header class="pane-header">
+        <button class="pane-me avatar-shell me" style={hue(peerId)} aria-haspopup="menu" aria-expanded={statusMenuOpen} title={$t('status.change')} onclick={() => statusMenuOpen = !statusMenuOpen}>
           {#if avatarDataUrl}<img src={avatarDataUrl} alt="" />{:else}<span>{displayName.slice(0, 1).toUpperCase()}</span>{/if}
           <i class:online={running} data-status={running ? presenceStatus : 'offline'}></i>
-        </div>
-        <div class="profile-copy">
-          <strong>{displayName}</strong>
-          <span>{running ? $t(`status.${presenceStatus}`) : $t('profile.offline')}</span>
-        </div>
+        </button>
+        <h1>{view === 'contacts' ? $t('nav.contacts') : $t('nav.chats')}</h1>
         {#if updateCandidate}
-          <button class="roster-update" aria-label={$t('update.install', { version: updateCandidate.version })} title={$t('update.install', { version: updateCandidate.version })} disabled={updateStatus === 'downloading' || updateStatus === 'installing'} onclick={installUpdate}><Download size={17} /></button>
+          <button class="roster-update pane-action" aria-label={$t('update.install', { version: updateCandidate.version })} title={$t('update.install', { version: updateCandidate.version })} disabled={updateStatus === 'downloading' || updateStatus === 'installing'} onclick={installUpdate}><Download size={18} /></button>
         {/if}
-        <button class="new-chat-button" aria-label={$t('roster.newChat')} title={$t('roster.newChat')} aria-haspopup="menu" aria-expanded={newChatMenuOpen} onclick={() => newChatMenuOpen = !newChatMenuOpen}>
-          <SquarePen size={17} />
-        </button>
-        <button aria-label={$t('settings.open')} title={$t('settings.open')} onclick={() => openSettings()}>
-          <Settings size={17} />
-        </button>
+        {#if view === 'contacts'}
+          <button class="pane-action" aria-label={$t('roster.footer.newGroup')} title={$t('roster.footer.newGroup')} onclick={openGroupCreation}><UsersRound size={18} /></button>
+          <button class="pane-action accent" aria-label={$t('contacts.addFriend')} title={$t('contacts.addFriend')} onclick={openContacts}><UserRoundPlus size={18} /></button>
+        {:else}
+          <button class="pane-action accent new-chat-button" aria-label={$t('roster.newChat')} title={$t('roster.newChat')} aria-haspopup="menu" aria-expanded={newChatMenuOpen} onclick={() => newChatMenuOpen = !newChatMenuOpen}><SquarePen size={18} /></button>
+        {/if}
         {#if newChatMenuOpen}
           <button class="context-scrim" aria-label={$t('ctx.close')} onclick={() => newChatMenuOpen = false}></button>
           <div class="popup-menu new-chat-menu" role="menu">
-            <button role="menuitem" onclick={() => { newChatMenuOpen = false; openContacts() }}><UserRoundPlus size={15} />{$t('roster.empty.add')}</button>
+            <button role="menuitem" onclick={() => { newChatMenuOpen = false; goTo('contacts') }}><MessageCircleMore size={15} />{$t('chats.pickContact')}</button>
+            <button role="menuitem" onclick={() => { newChatMenuOpen = false; openContacts() }}><UserRoundPlus size={15} />{$t('contacts.addFriend')}</button>
             <button role="menuitem" onclick={() => { newChatMenuOpen = false; openGroupCreation() }}><UsersRound size={15} />{$t('roster.footer.newGroup')}</button>
-          </div>
-        {/if}
-        {#if statusMenuOpen}
-          <button class="context-scrim" aria-label={$t('ctx.close')} onclick={() => statusMenuOpen = false}></button>
-          <div class="popup-menu status-menu" role="menu">
-            {#if running}
-              <button role="menuitem" onclick={() => setPresenceStatus('online')}><i class="status-dot" data-status="online"></i>{$t('status.online')}</button>
-              <button role="menuitem" onclick={() => setPresenceStatus('busy')}><i class="status-dot" data-status="busy"></i>{$t('status.busy')}</button>
-              <button role="menuitem" onclick={() => setPresenceStatus('away')}><i class="status-dot" data-status="away"></i>{$t('status.away')}</button>
-              <div class="menu-separator" role="separator"></div>
-              <button role="menuitem" onclick={() => { statusMenuOpen = false; void stopNode() }}><WifiOff size={14} />{$t('action.goOffline')}</button>
-            {:else}
-              <button role="menuitem" onclick={() => { statusMenuOpen = false; void startNode(false) }}>{$t('action.connect')}</button>
-            {/if}
-            {#if lockStatus.enabled}<button role="menuitem" onclick={() => void lockNow()}><LockKeyhole size={14} />{$t('lock.lockNow')}</button>{/if}
-            <button role="menuitem" class="danger-item" disabled={loggingOut} onclick={() => void logout()}><LogOut size={14} />{$t('action.disconnect')}</button>
           </div>
         {/if}
       </header>
@@ -2914,14 +2937,15 @@
         </label>
       </div>
 
+      {#if view === 'chats'}
       <div class="roster-filters" role="tablist" aria-label={$t('roster.filter')}>
         <button role="tab" aria-selected={rosterFilter === 'all'} class:active={rosterFilter === 'all'} onclick={() => rosterFilter = 'all'}>{$t('roster.filter.all')}</button>
-        <button role="tab" aria-selected={rosterFilter === 'online'} class:active={rosterFilter === 'online'} onclick={() => rosterFilter = 'online'}>{$t('roster.filter.online')} <small>{onlineContacts.length}</small></button>
+        <button role="tab" aria-selected={rosterFilter === 'unread'} class:active={rosterFilter === 'unread'} onclick={() => rosterFilter = 'unread'}>{$t('roster.filter.unread')}{#if totalUnread}<small>{totalUnread}</small>{/if}</button>
         {#if chatGroups.length}<button role="tab" aria-selected={rosterFilter === 'groups'} class:active={rosterFilter === 'groups'} onclick={() => rosterFilter = 'groups'}>{$t('roster.filter.groups')}</button>{/if}
       </div>
 
       <section class="contact-list" aria-label={$t('roster.contacts')}>
-        {#each rosterItems as item (item.key)}
+        {#each chatItems as item (item.key)}
           {#if item.group}
             {@const group = item.group}
             <button class:active={group.id === selectedGroupId} class:has-unread={item.unread > 0} class="contact-row group-chat-row" oncontextmenu={(event) => showGroupMenu(event, group)} onclick={() => selectGroup(group.id)}>
@@ -2951,23 +2975,93 @@
             </button>
           {/if}
         {:else}
-          {#if contacts.length || chatGroups.length}
+          {#if searchQuery.trim() || rosterFilter !== 'all'}
             <div class="empty-contacts compact">
               <strong>{$t('roster.noResults.title')}</strong>
               <p>{$t('roster.noResults.body')}</p>
+            </div>
+          {:else if contacts.length || chatGroups.length}
+            <div class="empty-contacts">
+              <span class="empty-people" aria-hidden="true"><i></i><i></i></span>
+              <strong>{$t('chats.empty.title')}</strong>
+              <p>{$t('chats.empty.body')}</p>
+              <button onclick={() => goTo('contacts')}><MessageCircleMore size={15} /> {$t('chats.pickContact')}</button>
             </div>
           {:else}
             <div class="empty-contacts">
               <span class="empty-people" aria-hidden="true"><i></i><i></i></span>
               <strong>{$t('roster.empty.title')}</strong>
               <p>{$t('roster.empty.body')}</p>
-              <button onclick={openContacts}><Plus size={15} /> {$t('roster.empty.add')}</button>
+              <button onclick={openContacts}><Plus size={15} /> {$t('contacts.addFriend')}</button>
             </div>
           {/if}
         {/each}
       </section>
+      {:else}
+      <section class="contact-list directory" aria-label={$t('nav.contacts')}>
+        <div class="directory-actions">
+          <button class="directory-card accent" onclick={openContacts}>
+            <span><UserRoundPlus size={20} /></span>
+            <span><strong>{$t('contacts.addFriend')}</strong><small>{$t('contacts.addFriendHint')}</small></span>
+          </button>
+          <button class="directory-card" onclick={openGroupCreation}>
+            <span><UsersRound size={20} /></span>
+            <span><strong>{$t('roster.footer.newGroup')}</strong><small>{$t('contacts.newGroupHint')}</small></span>
+          </button>
+        </div>
+        {#if contactRequests.length}
+          <div class="roster-section-label">{$t('contacts.requests')} <b class="unread">{contactRequests.length}</b></div>
+          {#each contactRequests as request (request.peerId)}
+            <div class="request-row">
+              <span class="avatar-shell contact-avatar" style={hue(request.peerId)}><span>{request.name.slice(0, 1).toUpperCase()}</span></span>
+              <span class="contact-copy">
+                <strong>{request.name}</strong>
+                <small>{$t(request.viaInvite ? 'contactRequest.usedInvite' : 'contactRequest.wants', { name: request.name })}</small>
+                <small class="contact-request-fingerprint">{$t('contactRequest.fingerprint', { fingerprint: request.fingerprint })}</small>
+              </span>
+              <span class="request-actions">
+                <button class="secondary-button" onclick={() => rejectContactRequest(request.peerId)}>{$t('offer.decline')}</button>
+                <button class="primary-button" onclick={() => acceptContactRequest(request.peerId)}>{$t('offer.accept')}</button>
+              </span>
+            </div>
+          {/each}
+        {/if}
+        {#if directoryGroups.length}
+          <div class="roster-section-label">{$t('roster.groupChats')}</div>
+          {#each directoryGroups as group (group.id)}
+            <div class="directory-row">
+              <button class="contact-row" onclick={() => { selectGroup(group.id); view = 'chats' }} oncontextmenu={(event) => showGroupMenu(event, group)}>
+                <span class="avatar-shell contact-avatar group-chat-avatar" style={hue(group.id)}><UsersRound size={20} /></span>
+                <span class="contact-copy"><strong>{group.name}</strong><small>{$t('roster.participants', { count: group.members.length })}</small></span>
+              </button>
+              <button class="row-more" aria-label={$t('conv.more')} title={$t('conv.more')} onclick={(event) => openMenuAt(event, undefined, group)}><Ellipsis size={18} /></button>
+            </div>
+          {/each}
+        {/if}
+        {#if directoryContacts.length}
+          <div class="roster-section-label">{$t('contacts.all')} · {$t('roster.online', { count: onlineContacts.length })}</div>
+          {#each directoryContacts as contact (contact.peerId)}
+            <div class="directory-row">
+              <button class="contact-row" onclick={() => { selectContact(contact.peerId); view = 'chats' }} oncontextmenu={(event) => showContactMenu(event, contact)}>
+                <span class:offline={!contact.online} class="avatar-shell contact-avatar" style={hue(contact.peerId)}>
+                  {#if contactAvatars[contact.peerId]}<img src={contactAvatars[contact.peerId]} alt="" />{:else}<span>{contact.name.slice(0, 1).toUpperCase()}</span>{/if}
+                  <i class:online={contact.online} data-status={contact.online ? (contactStatuses[contact.peerId] || 'online') : 'offline'}></i>
+                </span>
+                <span class="contact-copy"><strong>{contact.name}</strong><small class="presence" data-status={contact.online ? (contactStatuses[contact.peerId] || 'online') : 'offline'}>{contact.online ? $t(`status.${contactStatuses[contact.peerId] || 'online'}`) : $t('profile.offline')}</small></span>
+              </button>
+              <button class="row-more" aria-label={$t('conv.more')} title={$t('conv.more')} onclick={(event) => openMenuAt(event, contact)}><Ellipsis size={18} /></button>
+            </div>
+          {/each}
+        {:else if !contactRequests.length}
+          <div class="empty-contacts compact">
+            <strong>{searchQuery.trim() ? $t('roster.noResults.title') : $t('roster.empty.title')}</strong>
+            <p>{searchQuery.trim() ? $t('roster.noResults.body') : $t('roster.empty.body')}</p>
+          </div>
+        {/if}
+      </section>
+      {/if}
 
-      <button class="new-chat-fab" aria-label={$t('roster.newChat')} title={$t('roster.newChat')} onclick={() => newChatMenuOpen = !newChatMenuOpen}><SquarePen size={20} /></button>
+      {#if view === 'chats'}<button class="new-chat-fab" aria-label={$t('roster.newChat')} title={$t('roster.newChat')} onclick={() => newChatMenuOpen = !newChatMenuOpen}><SquarePen size={20} /></button>{/if}
     </aside>
 
     <button class="roster-scrim" aria-label={$t('conv.closeList')} onclick={() => rosterOpen = false}></button>
@@ -2978,6 +3072,7 @@
           <button class="mobile-roster-button" aria-label={$t('conv.openList')} onclick={closeMobileChat}>
             <ArrowLeft size={20} />
           </button>
+          <button class="conversation-person-open" disabled={!activeContact && !activeGroup} title={$t('conv.details')} onclick={openConversationDetails}>
           <div class="avatar-shell large" class:group-avatar={!!activeGroup} style={hue(activeGroup?.id || activeContact?.peerId)}>
             {#if activeGroup}<UsersRound size={20} />{:else if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase() || '?'}</span>{/if}
             {#if activeContact}<i class:online={activeContact.online}></i>{/if}
@@ -2988,6 +3083,7 @@
               {activeGroup ? $t('conv.groupConnected', { count: groupOnline }) : ready ? $t('conv.availableProtected') : activeContact?.online ? $t('conv.preparing') : activeContact ? $t('conv.offline') : $t('conv.choose')}
             </small>
           </span>
+          </button>
         </div>
         <div class="header-actions">
           <span
@@ -3002,6 +3098,9 @@
           <button class:active={detailsOpen} class="header-tool" aria-label={$t('conv.details')} title={$t('conv.details')} onclick={openConversationDetails}>
             <Info size={17} />
           </button>
+          {#if activeContact || activeGroup}
+            <button class="header-tool" aria-label={$t('conv.more')} title={$t('conv.more')} onclick={(event) => openMenuAt(event, activeContact, activeGroup)}><EllipsisVertical size={18} /></button>
+          {/if}
         </div>
       </header>
 
@@ -3274,6 +3373,29 @@
   </div>
 </main>
 
+{#if statusMenuOpen}
+  <button class="context-scrim" aria-label={$t('ctx.close')} onclick={() => statusMenuOpen = false}></button>
+  <div class="popup-menu status-menu" role="menu">
+    <div class="status-menu-head">
+      <strong>{displayName}</strong>
+      <small>{running ? $t(`status.${presenceStatus}`) : $t('profile.offline')}</small>
+    </div>
+    <div class="menu-separator" role="separator"></div>
+    {#if running}
+      <button role="menuitem" class:current={presenceStatus === 'online'} onclick={() => setPresenceStatus('online')}><i class="status-dot" data-status="online"></i>{$t('status.online')}</button>
+      <button role="menuitem" class:current={presenceStatus === 'busy'} onclick={() => setPresenceStatus('busy')}><i class="status-dot" data-status="busy"></i>{$t('status.busy')}</button>
+      <button role="menuitem" class:current={presenceStatus === 'away'} onclick={() => setPresenceStatus('away')}><i class="status-dot" data-status="away"></i>{$t('status.away')}</button>
+      <button role="menuitem" onclick={() => { statusMenuOpen = false; void stopNode() }}><WifiOff size={14} />{$t('action.goOffline')}</button>
+    {:else}
+      <button role="menuitem" onclick={() => { statusMenuOpen = false; void startNode(false) }}>{$t('action.connect')}</button>
+    {/if}
+    <div class="menu-separator" role="separator"></div>
+    <button role="menuitem" onclick={() => { statusMenuOpen = false; openSettings('profile') }}><UserRound size={14} />{$t('status.editProfile')}</button>
+    {#if lockStatus.enabled}<button role="menuitem" onclick={() => { statusMenuOpen = false; void lockNow() }}><LockKeyhole size={14} />{$t('lock.lockNow')}</button>{/if}
+    <button role="menuitem" class="danger-item" disabled={loggingOut} onclick={() => void logout()}><LogOut size={14} />{$t('action.disconnect')}</button>
+  </div>
+{/if}
+
 {#if contextPeerId || contextGroupId}
   {@const contextConversation = contextGroupId ? groupConversationKey(contextGroupId) : peerConversationKey(contextPeerId)}
   <button class="context-scrim" aria-label={$t('ctx.close')} onclick={closeContextMenu}></button>
@@ -3475,15 +3597,16 @@
 {/if}
 
 {#if profileOpen}
-  <div class="modal-backdrop">
+  <div class="modal-backdrop settings-page">
     <div class="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <button class="modal-close" aria-label={$t('window.close')} onclick={() => profileOpen = false}><X size={18} /></button>
       <header class="settings-header">
         <h2 id="settings-title">{$t('settings.title')}</h2>
       </header>
 
-      <div class="settings-shell">
-        <nav class="settings-navigation" aria-label={$t('settings.sections')}>
+      <div class="settings-shell" class:show-list={settingsListOpen}>
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -- i pulsanti interni sono già accessibili; qui si chiude solo l'elenco su mobile -->
+        <nav class="settings-navigation" aria-label={$t('settings.sections')} onclick={() => settingsListOpen = false}>
           <button class:active={settingsSection === 'profile'} aria-current={settingsSection === 'profile' ? 'page' : undefined} onclick={() => settingsSection = 'profile'}><UserRound size={17} /><span>{$t('settings.nav.profile')}</span></button>
           <button class:active={settingsSection === 'appearance'} aria-current={settingsSection === 'appearance' ? 'page' : undefined} onclick={() => settingsSection = 'appearance'}><Palette size={17} /><span>{$t('settings.nav.appearance')}</span></button>
           <button class:active={settingsSection === 'security'} aria-current={settingsSection === 'security' ? 'page' : undefined} onclick={() => settingsSection = 'security'}><LockKeyhole size={17} /><span>{$t('settings.nav.security')}</span></button>
@@ -3496,6 +3619,7 @@
         </nav>
 
         <div class="settings-content">
+          <button class="settings-back" onclick={() => settingsListOpen = true}><ArrowLeft size={18} /> {$t('nav.settings')}</button>
           {#if settingsSection === 'profile'}
             <section class="settings-panel" aria-labelledby="profile-panel-title">
               <header class="settings-panel-heading">
@@ -3747,41 +3871,18 @@
   </div>
 {/if}
 
-{#if contactRequests.length}
-  {#if isMobile}
-    {@const request = contactRequests[0]}
-    <div class="modal-backdrop contact-request-backdrop">
-      <div class="modal contact-request-modal" role="dialog" aria-modal="true" aria-labelledby="contact-request-title">
-        <span class="avatar-shell contact-request-avatar" style={hue(request.peerId)}><span>{request.name.slice(0, 1).toUpperCase()}</span></span>
-        <div class="contact-request-copy">
-          <strong id="contact-request-title">{$t('contactRequest.title')}</strong>
-          <small>{$t(request.viaInvite ? 'contactRequest.usedInvite' : 'contactRequest.wants', { name: request.name })}</small>
-          <small class="contact-request-fingerprint">{$t('contactRequest.fingerprint', { fingerprint: request.fingerprint })}</small>
-        </div>
-        <div class="contact-request-actions">
-          <button class="secondary-button" onclick={() => rejectContactRequest(request.peerId)}>{$t('offer.decline')}</button>
-          <button class="primary-button" onclick={() => acceptContactRequest(request.peerId)}>{$t('offer.accept')}</button>
-        </div>
-      </div>
-    </div>
-  {:else}
-    <div class="contact-requests" role="region" aria-label={$t('contactRequest.title')}>
-      {#each contactRequests as request (request.peerId)}
-        <div class="contact-request-card">
-          <span class="avatar-shell contact-avatar"><span>{request.name.slice(0, 1).toUpperCase()}</span></span>
-          <div class="contact-request-copy">
-            <strong>{$t('contactRequest.title')}</strong>
-            <small>{$t(request.viaInvite ? 'contactRequest.usedInvite' : 'contactRequest.wants', { name: request.name })}</small>
-            <small class="contact-request-fingerprint">{$t('contactRequest.fingerprint', { fingerprint: request.fingerprint })}</small>
-          </div>
-          <div class="contact-request-actions">
-            <button class="secondary-button" onclick={() => rejectContactRequest(request.peerId)}>{$t('offer.decline')}</button>
-            <button class="primary-button" onclick={() => acceptContactRequest(request.peerId)}>{$t('offer.accept')}</button>
-          </div>
-        </div>
-      {/each}
-    </div>
-  {/if}
+{#if contactRequests.length && view === 'chats'}
+  {@const request = contactRequests[0]}
+  <div class="contact-requests" role="region" aria-label={$t('contactRequest.title')}>
+    <button class="request-banner" onclick={() => { goTo('contacts'); mobileChatOpen = false }}>
+      <span class="avatar-shell contact-avatar" style={hue(request.peerId)}><span>{request.name.slice(0, 1).toUpperCase()}</span></span>
+      <span class="contact-request-copy">
+        <strong>{$t('contactRequest.title')}{#if contactRequests.length > 1} · +{contactRequests.length - 1}{/if}</strong>
+        <small>{$t(request.viaInvite ? 'contactRequest.usedInvite' : 'contactRequest.wants', { name: request.name })}</small>
+      </span>
+      <b>{$t('requests.view')}</b>
+    </button>
+  </div>
 {/if}
 
 {#if confirmRequest}

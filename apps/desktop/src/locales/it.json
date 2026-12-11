@@ -574,5 +574,21 @@
   "lock.intro.body": "Con un PIN, solo tu puoi aprire l'app e leggere le chat. Puoi anche impostare un PIN di emergenza che, se inserito, cancella le chat e mostra conversazioni finte.",
   "lock.intro.bodyFingerprint": "Con un PIN, solo tu puoi aprire l'app e leggere le chat, e puoi sbloccarla anche con l'impronta. Puoi anche impostare un PIN di emergenza che, se inserito, cancella le chat e mostra conversazioni finte.",
   "lock.intro.later": "Più tardi",
-  "lock.intro.setup": "Imposta PIN"
+  "lock.intro.setup": "Imposta PIN",
+  "nav.label": "Sezioni",
+  "nav.chats": "Chat",
+  "nav.contacts": "Contatti",
+  "nav.settings": "Impostazioni",
+  "contacts.addFriend": "Aggiungi un amico",
+  "contacts.addFriendHint": "Con un codice d'invito, un QR o un link",
+  "contacts.newGroupHint": "Una chat con più persone",
+  "contacts.requests": "Richieste",
+  "contacts.all": "Tutti i contatti",
+  "chats.pickContact": "Scrivi a un contatto",
+  "chats.empty.title": "Nessuna chat ancora",
+  "chats.empty.body": "Scegli un contatto per iniziare a scrivere.",
+  "roster.filter.unread": "Non lette",
+  "requests.view": "Vedi",
+  "conv.more": "Altre azioni",
+  "status.editProfile": "Modifica profilo"
 }

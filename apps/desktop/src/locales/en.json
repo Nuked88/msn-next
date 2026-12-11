@@ -574,5 +574,21 @@
   "lock.intro.body": "With a PIN, only you can open the app and read your chats. You can also set an emergency PIN that, when entered, deletes your chats and shows fake conversations.",
   "lock.intro.bodyFingerprint": "With a PIN, only you can open the app and read your chats, and you can also unlock it with your fingerprint. You can also set an emergency PIN that, when entered, deletes your chats and shows fake conversations.",
   "lock.intro.later": "Later",
-  "lock.intro.setup": "Set PIN"
+  "lock.intro.setup": "Set PIN",
+  "nav.label": "Sections",
+  "nav.chats": "Chats",
+  "nav.contacts": "Contacts",
+  "nav.settings": "Settings",
+  "contacts.addFriend": "Add a friend",
+  "contacts.addFriendHint": "With an invite code, a QR or a link",
+  "contacts.newGroupHint": "A chat with several people",
+  "contacts.requests": "Requests",
+  "contacts.all": "All contacts",
+  "chats.pickContact": "Message a contact",
+  "chats.empty.title": "No chats yet",
+  "chats.empty.body": "Pick a contact to start writing.",
+  "roster.filter.unread": "Unread",
+  "requests.view": "View",
+  "conv.more": "More actions",
+  "status.editProfile": "Edit profile"
 }
