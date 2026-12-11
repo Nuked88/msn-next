@@ -78,6 +78,40 @@ pub enum SyncOperation {
         id: String,
         changed_at_ms: u64,
     },
+    /// Nome del profilo: è dell'account, uguale su tutti i suoi dispositivi.
+    SetProfileName {
+        name: String,
+        changed_at_ms: u64,
+    },
+    /// Immagine del profilo (PNG già ridotto), `None` se tolta. Chi la riceve
+    /// la ricodifica: non usa mai i byte di un altro dispositivo così come sono.
+    SetProfileAvatar {
+        #[serde(with = "serde_bytes")]
+        image: Option<Vec<u8>>,
+        changed_at_ms: u64,
+    },
+    /// Emoticon personalizzata della raccolta. `key` è l'id con cui l'ha
+    /// creata il primo dispositivo: resta quello anche se la ricodifica di
+    /// un altro dispositivo producesse byte (e quindi un id locale) diversi.
+    UpsertEmoticon {
+        key: String,
+        trigger: String,
+        name: String,
+        #[serde(with = "serde_bytes")]
+        image: Vec<u8>,
+        changed_at_ms: u64,
+    },
+    DeleteEmoticon {
+        key: String,
+        changed_at_ms: u64,
+    },
+    /// Notifiche silenziate per una conversazione (`peer:<id>` o `group:<id>`).
+    SetNotificationMute {
+        conversation: String,
+        muted: bool,
+        until_ms: Option<u64>,
+        changed_at_ms: u64,
+    },
 }
 
 /// Byte di record per richiesta Pair/Sync. Il codec cbor di libp2p rifiuta
@@ -98,6 +132,8 @@ pub struct SyncApplyResult {
     pub contacts_changed: bool,
     pub conversations_changed: bool,
     pub groups_changed: bool,
+    /// Modifiche allo stato dell'account accettate, nell'ordine di arrivo.
+    pub account_changes: Vec<SyncOperation>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -210,6 +246,14 @@ impl History {
         CREATE TABLE IF NOT EXISTS outbox (
             id INTEGER PRIMARY KEY,
             entry BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS account_profile (
+            key TEXT PRIMARY KEY,
+            value BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS notification_mutes (
+            conversation TEXT PRIMARY KEY,
+            until_ms INTEGER
         );",
         )?;
         if !column_exists(&connection, "contacts", "account_id")? {
@@ -976,6 +1020,7 @@ impl History {
             if exists {
                 continue;
             }
+            let replaceable = replaced_entity(&record.operation).is_some();
             if self.apply_operation(&record.op_id, &record.operation)? {
                 result.applied += 1;
                 match record.operation {
@@ -993,11 +1038,168 @@ impl History {
                         result.groups_changed = true;
                         result.conversations_changed = true;
                     }
+                    SyncOperation::SetProfileName { .. }
+                    | SyncOperation::SetProfileAvatar { .. }
+                    | SyncOperation::UpsertEmoticon { .. }
+                    | SyncOperation::DeleteEmoticon { .. }
+                    | SyncOperation::SetNotificationMute { .. } => {
+                        result.account_changes.push(record.operation.clone());
+                    }
                 }
+            } else if replaceable {
+                // Superata da una versione più recente: nel log non serve
+                // (e un'immagine vecchia occuperebbe spazio per niente).
+                continue;
             }
             self.append_sync_record(&record.op_id, &record.operation)?;
         }
         Ok(result)
+    }
+
+    /// Nome del profilo registrato, se l'account ne ha già uno sincronizzato.
+    pub fn profile_name(&self) -> Result<Option<String>, Box<dyn Error>> {
+        self.profile_value("name")?
+            .map(|bytes| String::from_utf8(bytes).map_err(Into::into))
+            .transpose()
+    }
+
+    /// Hash dell'avatar registrato: `Some(None)` se l'account l'ha tolto,
+    /// `None` se non è mai stato sincronizzato.
+    pub fn profile_avatar_id(&self) -> Result<Option<Option<[u8; 32]>>, Box<dyn Error>> {
+        Ok(self
+            .profile_value("avatar")?
+            .map(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok()))
+    }
+
+    fn profile_value(&self, key: &str) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+        let value: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT value FROM account_profile WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        value.map(|value| self.unseal(&value)).transpose()
+    }
+
+    fn set_profile_value(&self, key: &str, value: &[u8]) -> Result<(), Box<dyn Error>> {
+        self.connection.execute(
+            "INSERT INTO account_profile (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, self.seal(value)?],
+        )?;
+        Ok(())
+    }
+
+    /// Nuovo nome scelto su questo dispositivo: va agli altri al prossimo sync.
+    pub fn set_profile_name(&self, name: &str) -> Result<(), Box<dyn Error>> {
+        if self.profile_name()?.as_deref() == Some(name) {
+            return Ok(());
+        }
+        self.commit_local(SyncOperation::SetProfileName {
+            name: name.to_owned(),
+            changed_at_ms: now_ms(),
+        })
+    }
+
+    /// Nuova immagine del profilo scelta su questo dispositivo (`None` se
+    /// tolta). `image` è il PNG già ridotto che vedono anche i contatti.
+    pub fn set_profile_avatar(&self, image: Option<Vec<u8>>) -> Result<(), Box<dyn Error>> {
+        let id = image.as_ref().map(|bytes| *blake3::hash(bytes).as_bytes());
+        if self.profile_avatar_id()? == Some(id) {
+            return Ok(());
+        }
+        self.commit_local(SyncOperation::SetProfileAvatar {
+            image,
+            changed_at_ms: now_ms(),
+        })?;
+        self.note_profile_avatar(id)
+    }
+
+    /// Il nodo ha salvato l'avatar ricevuto da un altro dispositivo (dopo la
+    /// ricodifica): da qui in poi è questo l'avatar di riferimento.
+    pub fn note_profile_avatar(&self, id: Option<[u8; 32]>) -> Result<(), Box<dyn Error>> {
+        self.set_profile_value("avatar", id.as_ref().map_or(&[][..], |id| &id[..]))
+    }
+
+    pub fn upsert_emoticon(
+        &self,
+        key: &str,
+        trigger: &str,
+        name: &str,
+        image: Vec<u8>,
+    ) -> Result<(), Box<dyn Error>> {
+        self.commit_local(SyncOperation::UpsertEmoticon {
+            key: key.to_owned(),
+            trigger: trigger.to_owned(),
+            name: name.to_owned(),
+            image,
+            changed_at_ms: now_ms(),
+        })
+    }
+
+    pub fn delete_emoticon(&self, key: &str) -> Result<(), Box<dyn Error>> {
+        self.commit_local(SyncOperation::DeleteEmoticon {
+            key: key.to_owned(),
+            changed_at_ms: now_ms(),
+        })
+    }
+
+    pub fn notification_mutes(
+        &self,
+    ) -> Result<std::collections::HashMap<String, Option<u64>>, Box<dyn Error>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT conversation, until_ms FROM notification_mutes")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Silenzia o riattiva una conversazione su tutti i dispositivi. Non
+    /// scrive nulla se lo stato è già questo: l'app ripete le sue scelte a
+    /// ogni avvio e non deve scavalcare quelle fatte altrove nel frattempo.
+    pub fn set_notification_mute(
+        &self,
+        conversation: &str,
+        muted: bool,
+        until_ms: Option<u64>,
+    ) -> Result<bool, Box<dyn Error>> {
+        let current = self.notification_mutes()?.get(conversation).copied();
+        let wanted = muted.then_some(until_ms);
+        if current == wanted {
+            return Ok(false);
+        }
+        self.commit_local(SyncOperation::SetNotificationMute {
+            conversation: conversation.to_owned(),
+            muted,
+            until_ms,
+            changed_at_ms: now_ms(),
+        })?;
+        Ok(true)
+    }
+
+    /// Registra lo stato attuale di questo dispositivo come versione "di
+    /// partenza" (istante 0), solo per ciò che l'account non ha ancora mai
+    /// sincronizzato. Qualsiasi modifica vera, anche di un altro dispositivo,
+    /// la supera. Restituisce se l'ha registrata.
+    pub fn seed_account_state(&self, operation: SyncOperation) -> Result<bool, Box<dyn Error>> {
+        let mut operation = operation;
+        let Some((entity, changed_at_ms)) = versioned_entity(&mut operation) else {
+            return Ok(false);
+        };
+        if self.entity_version(&entity)?.is_some() {
+            return Ok(false);
+        }
+        *changed_at_ms = 0;
+        self.commit_local(operation)?;
+        Ok(true)
+    }
+
+    /// L'account ha già una versione di questa entità (`profile:name`,
+    /// `emoticon:<id>`...).
+    pub fn has_version(&self, entity: &str) -> Result<bool, Box<dyn Error>> {
+        Ok(self.entity_version(entity)?.is_some())
     }
 
     fn commit_local(&self, mut operation: SyncOperation) -> Result<(), Box<dyn Error>> {
@@ -1030,6 +1232,14 @@ impl History {
             "INSERT OR IGNORE INTO sync_log (op_id, payload, event_id, peer) VALUES (?1, ?2, ?3, ?4)",
             params![op_id, self.seal(&payload)?, event_id, peer],
         )?;
+        // Del profilo, di un'emoticon o di una conversazione silenziata
+        // conta solo l'ultima versione: le precedenti escono dal log.
+        if let Some(entity) = replaced_entity(operation) {
+            self.connection.execute(
+                "DELETE FROM sync_log WHERE peer = ?1 AND op_id != ?2",
+                params![entity, op_id],
+            )?;
+        }
         Ok(())
     }
 
@@ -1325,6 +1535,54 @@ impl History {
                 self.redact_sync_log("peer", &conversation)?;
                 true
             }
+            SyncOperation::SetProfileName {
+                name,
+                changed_at_ms,
+            } => {
+                let name = name.trim();
+                if name.is_empty() || name.len() > 64 {
+                    return Ok(false);
+                }
+                if !self.accept_version("profile:name", *changed_at_ms, op_id)? {
+                    return Ok(false);
+                }
+                self.set_profile_value("name", name.as_bytes())?;
+                true
+            }
+            SyncOperation::SetProfileAvatar { changed_at_ms, .. } => {
+                // L'hash si registra quando il nodo ha davvero salvato
+                // l'immagine (`note_profile_avatar`): qui solo la versione.
+                self.accept_version("profile:avatar", *changed_at_ms, op_id)?
+            }
+            SyncOperation::UpsertEmoticon {
+                key, changed_at_ms, ..
+            }
+            | SyncOperation::DeleteEmoticon { key, changed_at_ms } => {
+                self.accept_version(&format!("emoticon:{key}"), *changed_at_ms, op_id)?
+            }
+            SyncOperation::SetNotificationMute {
+                conversation,
+                muted,
+                until_ms,
+                changed_at_ms,
+            } => {
+                if !self.accept_version(&format!("mute:{conversation}"), *changed_at_ms, op_id)? {
+                    return Ok(false);
+                }
+                if *muted {
+                    self.connection.execute(
+                        "INSERT INTO notification_mutes (conversation, until_ms) VALUES (?1, ?2)
+                         ON CONFLICT(conversation) DO UPDATE SET until_ms = excluded.until_ms",
+                        params![conversation, until_ms],
+                    )?;
+                } else {
+                    self.connection.execute(
+                        "DELETE FROM notification_mutes WHERE conversation = ?1",
+                        [conversation],
+                    )?;
+                }
+                true
+            }
         };
         Ok(applied)
     }
@@ -1429,10 +1687,27 @@ impl History {
 }
 
 /// Messaggio e conversazione a cui si riferisce una riga del sync_log.
-fn sync_subject(operation: &SyncOperation) -> (Option<&str>, Option<&str>) {
+fn sync_subject(operation: &SyncOperation) -> (Option<&str>, Option<String>) {
     match operation {
-        SyncOperation::RecordEvent(event) => (Some(&event.event_id), Some(&event.peer)),
-        _ => (None, None),
+        SyncOperation::RecordEvent(event) => (Some(&event.event_id), Some(event.peer.clone())),
+        operation => (None, replaced_entity(operation)),
+    }
+}
+
+/// Entità di cui il log tiene solo l'ultima operazione. La chiave finisce
+/// nella colonna `peer` del sync_log con un prefisso che nessun peer o
+/// gruppo può avere, così si ritrova senza decifrare le righe.
+fn replaced_entity(operation: &SyncOperation) -> Option<String> {
+    match operation {
+        SyncOperation::SetProfileName { .. } => Some("account:profile:name".into()),
+        SyncOperation::SetProfileAvatar { .. } => Some("account:profile:avatar".into()),
+        SyncOperation::UpsertEmoticon { key, .. } | SyncOperation::DeleteEmoticon { key, .. } => {
+            Some(format!("account:emoticon:{key}"))
+        }
+        SyncOperation::SetNotificationMute { conversation, .. } => {
+            Some(format!("account:mute:{conversation}"))
+        }
+        _ => None,
     }
 }
 
@@ -1480,6 +1755,23 @@ fn versioned_entity(operation: &mut SyncOperation) -> Option<(String, &mut u64)>
         SyncOperation::DeleteGroup { id, changed_at_ms } => {
             Some((format!("group:{id}"), changed_at_ms))
         }
+        SyncOperation::SetProfileName { changed_at_ms, .. } => {
+            Some(("profile:name".into(), changed_at_ms))
+        }
+        SyncOperation::SetProfileAvatar { changed_at_ms, .. } => {
+            Some(("profile:avatar".into(), changed_at_ms))
+        }
+        SyncOperation::UpsertEmoticon {
+            key, changed_at_ms, ..
+        }
+        | SyncOperation::DeleteEmoticon { key, changed_at_ms } => {
+            Some((format!("emoticon:{key}"), changed_at_ms))
+        }
+        SyncOperation::SetNotificationMute {
+            conversation,
+            changed_at_ms,
+            ..
+        } => Some((format!("mute:{conversation}"), changed_at_ms)),
     }
 }
 
@@ -1878,6 +2170,41 @@ mod tests {
 
     /// I database precedenti all'indice vengono compattati una volta
     /// all'apertura.
+    #[test]
+    fn profile_keeps_only_the_latest_version_and_seeds_never_win() {
+        let dir = std::env::temp_dir().join(format!("msnnext-profile-{}", random_id()));
+        let a = History::open(&dir.join("a.db"), [3; 32]).unwrap();
+        let b = History::open(&dir.join("b.db"), [4; 32]).unwrap();
+        a.set_profile_name("Manuel").unwrap();
+        a.set_profile_avatar(Some(vec![1, 2, 3])).unwrap();
+        a.set_profile_avatar(Some(vec![4, 5, 6])).unwrap();
+        // Solo l'ultima immagine resta nel log.
+        assert_eq!(a.sync_records_since(0, 100).unwrap().len(), 2);
+        // Il dispositivo appena collegato aveva registrato il suo nome come
+        // partenza: la modifica vera lo supera.
+        assert!(b
+            .seed_account_state(SyncOperation::SetProfileName {
+                name: "Altro".into(),
+                changed_at_ms: 0,
+            })
+            .unwrap());
+        let applied = b
+            .apply_sync_records(&a.sync_records_since(0, 100).unwrap())
+            .unwrap();
+        assert_eq!(applied.account_changes.len(), 2);
+        assert_eq!(b.profile_name().unwrap().as_deref(), Some("Manuel"));
+        assert!(!b
+            .seed_account_state(SyncOperation::SetProfileName {
+                name: "Altro".into(),
+                changed_at_ms: 0,
+            })
+            .unwrap());
+        // Silenziare due volte la stessa chat non scrive due volte.
+        assert!(b.set_notification_mute("peer:x", true, None).unwrap());
+        assert!(!b.set_notification_mute("peer:x", true, None).unwrap());
+        fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn old_sync_log_is_compacted_on_open() {
         let path = std::env::temp_dir().join(format!("msnnext-compact-{}.db", std::process::id()));

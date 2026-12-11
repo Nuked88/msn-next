@@ -26,7 +26,7 @@ use devices::{
     RevokedDevice, SealedDeviceMessage,
 };
 use futures::StreamExt;
-use history::{ContactEntry, DeviceEntry, GroupChatEntry, History};
+use history::{ContactEntry, DeviceEntry, GroupChatEntry, History, SyncOperation};
 use libp2p::{
     autonat,
     core::transport::ListenerId,
@@ -562,6 +562,21 @@ pub enum ClientEvent {
     EmoticonRemoved {
         asset_id: String,
     },
+    /// La raccolta di emoticon è cambiata su un altro dispositivo dell'account.
+    EmoticonsSynced {
+        emoticons: Vec<ClientEmoticon>,
+        removed: Vec<String>,
+    },
+    /// Nome o immagine del profilo cambiati su un altro dispositivo
+    /// dell'account (o all'avvio, se il nome salvato era rimasto indietro).
+    OwnProfileChanged {
+        display_name: String,
+        avatar_changed: bool,
+    },
+    /// Conversazioni silenziate dell'account (stato completo).
+    NotificationMutes {
+        mutes: HashMap<String, Option<u64>>,
+    },
     /// Avatar di un contatto, già ricodificato in locale; `None` se l'ha tolto.
     ContactAvatar {
         peer_id: String,
@@ -1064,7 +1079,7 @@ async fn run_node(
 
     log::info!("peer: {local_peer_id}");
     log::info!("comandi: text <messaggio> | emote <trigger> <file> | file <percorso> | contact qr | contact export/import <file> | nudge | history | quit");
-    let display_name = args.name.clone();
+    let display_name = reconcile_profile_name(&history, &args.name);
     let _ = events.send(ClientEvent::Started {
         peer_id: local_peer_id.to_string(),
         display_name: display_name.clone(),
@@ -1113,7 +1128,7 @@ async fn run_node(
     let triggers = load_triggers(&args.emotes)?;
     let nudge_limits = HashMap::<PeerId, NudgeRateLimit>::new();
     let incoming_nudge_limits = HashMap::<PeerId, NudgeRateLimit>::new();
-    let notification_mutes = HashMap::<String, Option<u64>>::new();
+    let notification_mutes = history.notification_mutes()?;
     let sent_numbers = HashMap::<PeerId, u64>::new();
     let pending_offers = HashMap::<request_response::OutboundRequestId, PendingOffer>::new();
     let pending_transfers = HashMap::<request_response::OutboundRequestId, PendingTransfer>::new();
@@ -1157,6 +1172,7 @@ async fn run_node(
     let avatar_requests = HashSet::<PeerId>::new();
     let own_avatar = load_own_avatar(args.avatar.as_deref());
     let own_avatar_id = own_avatar.as_ref().map(|avatar| avatar.avatar_id);
+    reconcile_profile_avatar(&history, args.avatar.as_deref(), &own_avatar);
     images::prune_received_emoticons(&args.emotes);
     let attachment_receiver = Receiver::new(args.downloads.clone(), attachment_key);
     // Lavoro pesante sui file (hash in invio, verifica finale in ricezione)
@@ -1387,6 +1403,7 @@ async fn run_node(
         pending_device_requests,
         online_devices,
         known_devices,
+        account_state_seeded: false,
         device_sync_tick,
         handshake_tick,
         args,
@@ -1647,6 +1664,9 @@ struct Node {
     pending_device_requests: HashMap<request_response::OutboundRequestId, PendingDeviceRequest>,
     online_devices: HashSet<PeerId>,
     known_devices: HashMap<PeerId, DeviceEntry>,
+    /// Stato dell'account (profilo, emoticon) già registrato come versione di
+    /// partenza in questo avvio.
+    account_state_seeded: bool,
     device_sync_tick: tokio::time::Interval,
     revoked_devices: HashSet<PeerId>,
     handshake_tick: tokio::time::Interval,
@@ -1875,9 +1895,20 @@ impl Node {
             display_name,
             pending_device_requests,
             online_devices,
+            known_devices,
+            own_avatar,
+            triggers,
+            account_state_seeded,
             args,
             ..
         } = self;
+        // Account già collegato prima che profilo ed emoticon entrassero nel
+        // sync: lo stato di questo dispositivo diventa la versione di
+        // partenza, una volta per avvio.
+        if !*account_state_seeded && !known_devices.is_empty() {
+            *account_state_seeded = true;
+            seed_account_state(history, display_name, own_avatar, &args.emotes, triggers);
+        }
         let local_peer_id = *local_peer_id;
         let account_key = *account_key;
         let latest_seq = history.latest_sync_seq()?;
@@ -2331,6 +2362,7 @@ impl Node {
 
     fn on_command(&mut self, command: Option<ClientCommand>) -> Result<LoopFlow, Box<dyn Error>> {
         let Node {
+            history,
             local_peer_id,
             account_proof,
             own_avatar_id,
@@ -2451,6 +2483,14 @@ impl Node {
                         message: "nome non valido".into(),
                     });
                 } else {
+                    // L'app ripete il nome a ogni salvataggio delle
+                    // impostazioni: solo un nome davvero nuovo va agli altri
+                    // dispositivi (e scavalca quello che hanno).
+                    if name != display_name.as_str() {
+                        if let Err(error) = history.set_profile_name(name) {
+                            log::warn!("nome del profilo non sincronizzato: {error}");
+                        }
+                    }
                     *display_name = name.to_owned();
                     broadcast(
                         swarm,
@@ -2472,6 +2512,13 @@ impl Node {
             Some(ClientCommand::RefreshAvatar) => {
                 *own_avatar = load_own_avatar(args.avatar.as_deref());
                 *own_avatar_id = own_avatar.as_ref().map(|avatar| avatar.avatar_id);
+                // La stessa immagine va sugli altri dispositivi dell'account.
+                if args.avatar.is_some() {
+                    let image = own_avatar.as_ref().map(|avatar| avatar.bytes.clone());
+                    if let Err(error) = history.set_profile_avatar(image) {
+                        log::warn!("immagine del profilo non sincronizzata: {error}");
+                    }
+                }
                 broadcast(
                     swarm,
                     sessions,
@@ -2493,6 +2540,11 @@ impl Node {
                 muted,
                 until_ms,
             }) => {
+                // Vale per tutto l'account: gli altri dispositivi la ricevono
+                // col sync. Uno stato già uguale non scrive nulla.
+                if let Err(error) = history.set_notification_mute(&conversation, muted, until_ms) {
+                    log::warn!("notifiche silenziate non sincronizzate: {error}");
+                }
                 if muted {
                     notification_mutes.insert(conversation, until_ms);
                 } else {
@@ -4306,10 +4358,158 @@ impl Node {
         Ok(LoopFlow::Continue)
     }
 
+    /// Porta su file, nodo e interfaccia le modifiche allo stato dell'account
+    /// arrivate da un altro dispositivo (già accettate dal database).
+    fn apply_account_changes(&mut self, changes: Vec<SyncOperation>) {
+        if changes.is_empty() {
+            return;
+        }
+        let mut profile_changed = false;
+        let mut avatar_changed = false;
+        let mut emoticons = Vec::<ClientEmoticon>::new();
+        let mut removed = Vec::<String>::new();
+        let mut mutes_changed = false;
+        for change in changes {
+            match change {
+                SyncOperation::SetProfileName { name, .. } => {
+                    let name = name.trim();
+                    if !name.is_empty() && name.len() <= 64 && name != self.display_name {
+                        self.display_name = name.to_owned();
+                        profile_changed = true;
+                    }
+                }
+                SyncOperation::SetProfileAvatar { image, .. } => {
+                    let Some(path) = self.args.avatar.clone() else {
+                        continue;
+                    };
+                    let written = match image {
+                        Some(bytes) => images::reencode_avatar(&bytes)
+                            .and_then(|png| fs::write(&path, png).map_err(Into::into)),
+                        None => match fs::remove_file(&path) {
+                            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                                Err(error.into())
+                            }
+                            _ => Ok(()),
+                        },
+                    };
+                    if let Err(error) = written {
+                        log::warn!("immagine del profilo sincronizzata non salvata: {error}");
+                        continue;
+                    }
+                    self.own_avatar = load_own_avatar(Some(&path));
+                    self.own_avatar_id = self.own_avatar.as_ref().map(|avatar| avatar.avatar_id);
+                    if let Err(error) = self.history.note_profile_avatar(self.own_avatar_id) {
+                        log::warn!("immagine del profilo non registrata: {error}");
+                    }
+                    profile_changed = true;
+                    avatar_changed = true;
+                }
+                SyncOperation::UpsertEmoticon {
+                    key,
+                    trigger,
+                    name,
+                    image,
+                    ..
+                } => match apply_synced_emoticon(
+                    &self.args.emotes,
+                    &mut self.triggers,
+                    &key,
+                    &trigger,
+                    &name,
+                    &image,
+                ) {
+                    Ok(Some(offer)) => {
+                        let item = client_emoticon(&self.args.emotes, &offer, trigger.trim());
+                        removed.retain(|asset_id| *asset_id != item.asset_id);
+                        emoticons.retain(|existing| existing.asset_id != item.asset_id);
+                        emoticons.push(item);
+                    }
+                    Ok(None) => {}
+                    Err(error) => log::warn!("emoticon sincronizzata non salvata: {error}"),
+                },
+                SyncOperation::DeleteEmoticon { key, .. } => {
+                    let Some(existing) =
+                        find_emoticon_by_key(&self.args.emotes, &self.triggers, &key)
+                    else {
+                        continue;
+                    };
+                    match delete_emoticon(&self.args.emotes, existing.asset_id, &mut self.triggers)
+                    {
+                        Ok(()) => {
+                            let asset_id = hex_asset_id(&existing.asset_id);
+                            emoticons.retain(|item| item.asset_id != asset_id);
+                            removed.push(asset_id);
+                        }
+                        Err(error) => log::warn!("emoticon sincronizzata non eliminata: {error}"),
+                    }
+                }
+                SyncOperation::SetNotificationMute {
+                    conversation,
+                    muted,
+                    until_ms,
+                    ..
+                } => {
+                    if muted {
+                        self.notification_mutes.insert(conversation, until_ms);
+                    } else {
+                        self.notification_mutes.remove(&conversation);
+                    }
+                    mutes_changed = true;
+                }
+                _ => {}
+            }
+        }
+        if profile_changed {
+            broadcast(
+                &mut self.swarm,
+                &mut self.sessions,
+                &self.contact_devices,
+                &self.peers,
+                self.local_peer_id,
+                &mut self.sent_numbers,
+                ChatEvent::Presence(presence_update(
+                    &self.display_name,
+                    &self.presence_status,
+                    true,
+                    &self.account_proof,
+                    &self.own_avatar_id,
+                )),
+            );
+            let _ = self.events.send(ClientEvent::OwnProfileChanged {
+                display_name: self.display_name.clone(),
+                avatar_changed,
+            });
+        }
+        if !emoticons.is_empty() || !removed.is_empty() {
+            let _ = self
+                .events
+                .send(ClientEvent::EmoticonsSynced { emoticons, removed });
+        }
+        if mutes_changed {
+            let _ = self.events.send(ClientEvent::NotificationMutes {
+                mutes: self.notification_mutes.clone(),
+            });
+        }
+    }
+
     fn on_device_message(
         &mut self,
         peer: PeerId,
         message: request_response::Message<SealedDeviceMessage, SealedDeviceMessage>,
+    ) -> Result<LoopFlow, Box<dyn Error>> {
+        let mut account_changes = Vec::new();
+        let flow = self.handle_device_message(peer, message, &mut account_changes);
+        // Anche se la gestione si è fermata dopo aver applicato i record:
+        // quello che è già nel database va riportato su file e interfaccia.
+        self.apply_account_changes(account_changes);
+        flow
+    }
+
+    fn handle_device_message(
+        &mut self,
+        peer: PeerId,
+        message: request_response::Message<SealedDeviceMessage, SealedDeviceMessage>,
+        account_changes: &mut Vec<SyncOperation>,
     ) -> Result<LoopFlow, Box<dyn Error>> {
         let Node {
             revoked_devices,
@@ -4323,6 +4523,7 @@ impl Node {
             ml_dsa_identity,
             contact_identity,
             own_avatar_id,
+            own_avatar,
             swarm,
             display_name,
             peers,
@@ -4516,6 +4717,15 @@ impl Node {
                                 display_name,
                                 contact_addresses(swarm, &args.relays, local_peer_id),
                             ));
+                            // Il nuovo dispositivo deve ricevere anche nome,
+                            // immagine ed emoticon, non solo chat e contatti.
+                            seed_account_state(
+                                history,
+                                display_name,
+                                own_avatar,
+                                &args.emotes,
+                                triggers,
+                            );
                             let outgoing =
                                 history.sync_records_since(0, devices::MAX_SYNC_RECORDS)?;
                             let payload = DeviceResponse::Paired {
@@ -4585,7 +4795,8 @@ impl Node {
                             records,
                             root_stamp,
                         }) if pairing_key.is_none() && device.peer_id == peer.to_string() => {
-                            let applied = history.apply_sync_records(&records)?;
+                            let mut applied = history.apply_sync_records(&records)?;
+                            account_changes.append(&mut applied.account_changes);
                             let entry = device_entry(&device, now_ms());
                             history.save_device(&entry)?;
                             known_devices.insert(peer, entry);
@@ -4911,7 +5122,8 @@ impl Node {
                             }
                         }
                         online_devices.insert(peer);
-                        let applied = history.apply_sync_records(&records)?;
+                        let mut applied = history.apply_sync_records(&records)?;
+                        account_changes.append(&mut applied.account_changes);
                         let received_through = records.last().map_or(0, |record| record.seq);
                         history.update_sync_cursors(
                             &peer.to_string(),
@@ -5000,7 +5212,8 @@ impl Node {
                                 *announce_account = true;
                             }
                         }
-                        let applied = history.apply_sync_records(&records)?;
+                        let mut applied = history.apply_sync_records(&records)?;
+                        account_changes.append(&mut applied.account_changes);
                         let received_through = records.last().map_or_else(
                             || {
                                 history
@@ -5931,6 +6144,7 @@ impl Node {
 
     fn on_emoticon_command(&mut self, command: ClientCommand) -> Result<LoopFlow, Box<dyn Error>> {
         let Node {
+            history,
             triggers,
             pending_emoticons,
             avatar_cache,
@@ -5948,6 +6162,7 @@ impl Node {
                             .first()
                             .cloned()
                             .unwrap_or_default();
+                        sync_emoticon(history, &args.emotes, &offer, &trigger);
                         let _ = events.send(ClientEvent::EmoticonCatalog {
                             emoticons: vec![client_emoticon(&args.emotes, &offer, &trigger)],
                         });
@@ -5981,6 +6196,7 @@ impl Node {
                         ) {
                             Ok(offer) => {
                                 pending_emoticons.remove(&asset_id);
+                                sync_emoticon(history, &args.emotes, &offer, trigger.trim());
                                 let _ = events.send(ClientEvent::EmoticonCatalog {
                                     emoticons: vec![client_emoticon(
                                         &args.emotes,
@@ -6016,6 +6232,7 @@ impl Node {
                     Ok((offer, trigger.trim().to_owned()))
                 }) {
                     Ok((offer, trigger)) => {
+                        sync_emoticon(history, &args.emotes, &offer, &trigger);
                         let _ = events.send(ClientEvent::EmoticonCatalog {
                             emoticons: vec![client_emoticon(&args.emotes, &offer, &trigger)],
                         });
@@ -6027,8 +6244,13 @@ impl Node {
             }
             ClientCommand::DeleteEmoticon { asset_id } => {
                 match parse_asset_id(&asset_id).and_then(|asset_id| {
+                    let key = emoticon_sync_key(&args.emotes, &asset_id);
                     delete_emoticon(&args.emotes, asset_id, triggers)
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| error.to_string())?;
+                    if let Err(error) = history.delete_emoticon(&key) {
+                        log::warn!("eliminazione emoticon non sincronizzata: {error}");
+                    }
+                    Ok(())
                 }) {
                     Ok(()) => {
                         let _ = events.send(ClientEvent::EmoticonRemoved { asset_id });
@@ -9567,6 +9789,198 @@ fn received_client_emoticon(
 }
 
 /// L'avatar da offrire ai contatti, ricompresso dall'immagine del profilo.
+/// Nome con cui l'app parte quando l'utente non ne ha ancora scelto uno
+/// (per esempio un dispositivo appena collegato a un account esistente).
+const PLACEHOLDER_NAME: &str = "Amico";
+
+/// Il nome con cui partire. Se l'account ne ha già uno sincronizzato e l'app
+/// chiede il nome provvisorio, vale quello dell'account; un nome diverso e
+/// vero è stato cambiato mentre il nodo era fermo e va agli altri dispositivi.
+fn reconcile_profile_name(history: &History, requested: &str) -> String {
+    let stored = history.profile_name().unwrap_or_else(|error| {
+        log::warn!("nome del profilo non leggibile: {error}");
+        None
+    });
+    match stored {
+        Some(stored) if stored == requested || requested == PLACEHOLDER_NAME => stored,
+        Some(_) => {
+            if let Err(error) = history.set_profile_name(requested) {
+                log::warn!("nome del profilo non sincronizzato: {error}");
+            }
+            requested.to_owned()
+        }
+        None => requested.to_owned(),
+    }
+}
+
+/// Immagine del profilo cambiata (o tolta) mentre il nodo era fermo: l'app
+/// la salva su file senza avvisare il nodo, che la confronta qui con quella
+/// registrata nell'account.
+fn reconcile_profile_avatar(history: &History, path: Option<&Path>, own: &Option<AvatarUpdate>) {
+    if path.is_none() {
+        return;
+    }
+    let current = own.as_ref().map(|avatar| avatar.avatar_id);
+    match history.profile_avatar_id() {
+        Ok(Some(stored)) if stored != current => {
+            let image = own.as_ref().map(|avatar| avatar.bytes.clone());
+            if let Err(error) = history.set_profile_avatar(image) {
+                log::warn!("immagine del profilo non sincronizzata: {error}");
+            }
+        }
+        Ok(_) => {}
+        Err(error) => log::warn!("immagine del profilo non leggibile: {error}"),
+    }
+}
+
+/// Registra nome, immagine ed emoticon di questo dispositivo come versione di
+/// partenza per ciò che l'account non ha ancora mai sincronizzato. Serve per
+/// gli account nati prima che questi dati entrassero nel sync, e per il primo
+/// collegamento di un dispositivo nuovo. Il nome provvisorio non conta: un
+/// dispositivo collegato da poco non deve imporre "Amico" agli altri.
+fn seed_account_state(
+    history: &History,
+    display_name: &str,
+    own_avatar: &Option<AvatarUpdate>,
+    emotes: &Path,
+    triggers: &[Trigger],
+) {
+    let result = (|| -> Result<(), Box<dyn Error>> {
+        if display_name != PLACEHOLDER_NAME {
+            history.seed_account_state(SyncOperation::SetProfileName {
+                name: display_name.to_owned(),
+                changed_at_ms: 0,
+            })?;
+        }
+        if let Some(avatar) = own_avatar {
+            let seeded = history.seed_account_state(SyncOperation::SetProfileAvatar {
+                image: Some(avatar.bytes.clone()),
+                changed_at_ms: 0,
+            })?;
+            if seeded {
+                history.note_profile_avatar(Some(avatar.avatar_id))?;
+            }
+        }
+        for trigger in triggers {
+            let Ok(offer) = load_emoticon_offer(emotes, trigger) else {
+                continue;
+            };
+            let key = emoticon_sync_key(emotes, &trigger.asset_id);
+            if history.has_version(&format!("emoticon:{key}"))? {
+                continue;
+            }
+            history.seed_account_state(SyncOperation::UpsertEmoticon {
+                key,
+                trigger: trigger.text.clone(),
+                name: offer.metadata.name,
+                image: offer.bytes,
+                changed_at_ms: 0,
+            })?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        log::warn!("stato dell'account non registrato per il sync: {error}");
+    }
+}
+
+/// Id con cui un'emoticon della raccolta viaggia fra i dispositivi
+/// dell'account: quello del dispositivo che l'ha creata, se la ricodifica
+/// locale ha prodotto byte diversi, altrimenti l'id locale.
+fn emoticon_sync_key(store: &Path, asset_id: &[u8; 32]) -> String {
+    let local = hex_asset_id(asset_id);
+    fs::read_to_string(store.join(format!("{local}.synckey")))
+        .ok()
+        .and_then(|key| parse_asset_id(key.trim()).ok())
+        .map(|key| hex_asset_id(&key))
+        .unwrap_or(local)
+}
+
+fn find_emoticon_by_key(store: &Path, triggers: &[Trigger], key: &str) -> Option<Trigger> {
+    triggers
+        .iter()
+        .find(|trigger| emoticon_sync_key(store, &trigger.asset_id) == key)
+        .cloned()
+}
+
+/// Manda agli altri dispositivi un'emoticon creata, salvata o rinominata qui.
+fn sync_emoticon(history: &History, store: &Path, offer: &EmoticonOffer, trigger: &str) {
+    let key = emoticon_sync_key(store, &offer.metadata.asset_id);
+    if let Err(error) =
+        history.upsert_emoticon(&key, trigger, &offer.metadata.name, offer.bytes.clone())
+    {
+        log::warn!("emoticon non sincronizzata: {error}");
+    }
+}
+
+/// Applica un'emoticon arrivata da un altro dispositivo dell'account. Come
+/// per quelle dei contatti, i byte ricevuti si ricodificano da zero. `None`
+/// se non è cambiato nulla.
+fn apply_synced_emoticon(
+    store: &Path,
+    triggers: &mut Vec<Trigger>,
+    key: &str,
+    trigger: &str,
+    name: &str,
+    image: &[u8],
+) -> Result<Option<EmoticonOffer>, Box<dyn Error>> {
+    let key = hex_asset_id(&parse_asset_id(key)?);
+    let trigger = trigger.trim();
+    if trigger.is_empty() {
+        return Err("trigger mancante".into());
+    }
+    let name = match name.trim() {
+        name if name.is_empty() || name.chars().count() > 64 => "emoticon",
+        name => name,
+    };
+    if let Some(existing) = find_emoticon_by_key(store, triggers, &key) {
+        let mut offer = load_emoticon_offer(store, &existing)?;
+        if existing.text == trigger && offer.metadata.name == name {
+            return Ok(None);
+        }
+        offer.metadata.suggested_triggers = vec![trigger.to_owned()];
+        offer.metadata.name = name.to_owned();
+        save_offer(store, &offer, triggers)?;
+        return Ok(Some(offer));
+    }
+    if image.is_empty() || image.len() > MAX_EMOTICON_BYTES {
+        return Err("emoticon di dimensione non valida".into());
+    }
+    let mime = detect_mime(image).ok_or("formato emoticon non supportato")?;
+    let size = imagesize::blob_size(image)?;
+    if size.width == 0
+        || size.height == 0
+        || size.width > MAX_EMOTICON_SIDE
+        || size.height > MAX_EMOTICON_SIDE
+    {
+        return Err("dimensioni emoticon non valide".into());
+    }
+    let animated =
+        mime == Mime::Gif || mime == Mime::Webp && image.windows(4).any(|part| part == b"ANIM");
+    let reencoded = images::reencode_emoticon(image, mime, animated, MAX_EMOTICON_SIDE as u32)?;
+    if reencoded.bytes.len() > MAX_EMOTICON_BYTES {
+        return Err("emoticon troppo grande dopo la ricodifica".into());
+    }
+    let offer = EmoticonOffer {
+        metadata: Emoticon {
+            asset_id: *blake3::hash(&reencoded.bytes).as_bytes(),
+            mime: reencoded.mime,
+            width: reencoded.width,
+            height: reencoded.height,
+            animated: reencoded.animated,
+            suggested_triggers: vec![trigger.to_owned()],
+            name: name.to_owned(),
+        },
+        bytes: reencoded.bytes,
+    };
+    save_offer(store, &offer, triggers)?;
+    let local = hex_asset_id(&offer.metadata.asset_id);
+    if local != key {
+        fs::write(store.join(format!("{local}.synckey")), &key)?;
+    }
+    Ok(Some(offer))
+}
+
 fn load_own_avatar(path: Option<&Path>) -> Option<AvatarUpdate> {
     let path = path?;
     let source = fs::read(path).ok()?;
@@ -9993,13 +10407,26 @@ fn local_device_descriptor(
     name: &str,
     addresses: Vec<Multiaddr>,
 ) -> DeviceDescriptor {
+    // Il nome del profilo è lo stesso su tutti i dispositivi dell'account:
+    // nella lista dei dispositivi si distinguono per sistema.
     DeviceDescriptor {
         peer_id: peer_id.to_string(),
-        name: name.to_owned(),
+        name: format!("{name} ({})", device_platform()),
         addresses: addresses
             .into_iter()
             .map(|address| address.to_string())
             .collect(),
+    }
+}
+
+fn device_platform() -> &'static str {
+    match std::env::consts::OS {
+        "android" => "Android",
+        "ios" => "iOS",
+        "macos" => "Mac",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
     }
 }
 
@@ -10529,7 +10956,9 @@ fn delete_emoticon(
         return Err("emoticon non trovata".into());
     }
     let hash = hex_asset_id(&asset_id);
-    for extension in ["png", "jpg", "gif", "webp", "trigger", "name", "origin"] {
+    for extension in [
+        "png", "jpg", "gif", "webp", "trigger", "name", "origin", "synckey",
+    ] {
         let path = store.join(format!("{hash}.{extension}"));
         if path.exists() {
             fs::remove_file(path)?;
@@ -12423,7 +12852,10 @@ mod tests {
                 else {
                     unreachable!()
                 };
-                assert_eq!(preview_device_link(&link).unwrap().name, "Alice");
+                assert!(preview_device_link(&link)
+                    .unwrap()
+                    .name
+                    .starts_with("Alice ("));
 
                 // Bob è un contatto di Alice: è un'altra persona.
                 bob.send(ClientCommand::ImportDeviceLink { link: link.clone() });
@@ -12473,6 +12905,89 @@ mod tests {
                     .filter(|contact| foreign.contains(&contact.peer))
                     .count();
                 assert_eq!(leaked, 0, "i contatti di Carol sono finiti da Alice");
+            })
+            .await;
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// Un telefono collegato all'account restava "Amico", senza immagine né
+    /// emoticon: il profilo non era nel sync. Ora arriva al collegamento e
+    /// ogni modifica, da qualunque dispositivo, raggiunge gli altri.
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(windows, ignore = "il teardown libp2p può bloccare l'harness Windows")]
+    async fn profile_emoticons_and_mutes_follow_the_account() {
+        let root = test_root("profile-sync");
+        fs::create_dir_all(root.join("pc")).unwrap();
+        fs::write(
+            root.join("pc").join("profile-avatar.png"),
+            test_png(8, 8, [10, 120, 255, 255]),
+        )
+        .unwrap();
+        let emoticon = root.join("gatto.png");
+        fs::write(&emoticon, test_png(2, 2, [255, 200, 0, 255])).unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let mut pc = TestNode::start(device_config("Manuel", &root.join("pc"))).await;
+                pc.send(ClientCommand::CreateEmoticon {
+                    path: emoticon.clone(),
+                    trigger: ":gatto:".into(),
+                });
+                pc.until(|event| matches!(event, ClientEvent::EmoticonCatalog { emoticons } if !emoticons.is_empty()))
+                    .await;
+                recovery_code(&mut pc).await;
+                let mut phone =
+                    TestNode::start(device_config(PLACEHOLDER_NAME, &root.join("phone"))).await;
+                link_devices(&mut pc, &mut phone).await;
+                phone
+                    .until(|event| matches!(event, ClientEvent::OwnProfileChanged { display_name, avatar_changed: true } if display_name == "Manuel"))
+                    .await;
+                let ClientEvent::EmoticonsSynced { emoticons, .. } = phone
+                    .until(|event| matches!(event, ClientEvent::EmoticonsSynced { emoticons, .. } if emoticons.iter().any(|item| item.trigger == ":gatto:")))
+                    .await
+                else {
+                    unreachable!()
+                };
+                let synced_emoticon = emoticons[0].asset_id.clone();
+                assert!(root.join("phone").join("profile-avatar.png").is_file());
+
+                // Una modifica sul telefono arriva al PC.
+                phone.send(ClientCommand::UpdateDisplayName {
+                    name: "Manu".into(),
+                });
+                pc.until(|event| matches!(event, ClientEvent::OwnProfileChanged { display_name, .. } if display_name == "Manu"))
+                    .await;
+
+                // Chat silenziata sul PC: silenziata anche sul telefono.
+                pc.send(ClientCommand::SetNotificationMute {
+                    conversation: "group:prova".into(),
+                    muted: true,
+                    until_ms: None,
+                });
+                phone
+                    .until(|event| matches!(event, ClientEvent::NotificationMutes { mutes } if mutes.get("group:prova") == Some(&None)))
+                    .await;
+
+                // Emoticon eliminata sul telefono: sparisce anche dal PC.
+                phone.send(ClientCommand::DeleteEmoticon {
+                    asset_id: synced_emoticon,
+                });
+                pc.until(|event| matches!(event, ClientEvent::EmoticonsSynced { removed, .. } if removed.len() == 1))
+                    .await;
+                pc.shutdown().await;
+                phone.shutdown().await;
+
+                // Al riavvio il telefono parte con il nome dell'account anche
+                // se l'app gli passa ancora quello provvisorio.
+                let phone_history = History::open(
+                    &root.join("phone").join("history.db"),
+                    history_key_for(&root.join("phone")),
+                )
+                .unwrap();
+                assert_eq!(
+                    reconcile_profile_name(&phone_history, PLACEHOLDER_NAME),
+                    "Manu"
+                );
             })
             .await;
         fs::remove_dir_all(root).ok();

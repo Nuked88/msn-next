@@ -257,6 +257,32 @@ fn profile_view(data_dir: &Path, profile: StoredProfile) -> Result<ProfileView, 
     })
 }
 
+/// Allinea profile.json al profilo dell'account tenuto dal nodo.
+fn follow_synced_profile(data_dir: &Path, name: &str, avatar_changed: bool) -> Result<(), String> {
+    let path = data_dir.join("profile.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Ok(());
+    };
+    let mut profile: StoredProfile =
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    let avatar_file = if avatar_changed {
+        let file = "profile-avatar.png";
+        data_dir.join(file).exists().then(|| file.to_owned())
+    } else {
+        profile.avatar_file.clone()
+    };
+    if profile.name == name && profile.avatar_file == avatar_file {
+        return Ok(());
+    }
+    profile.name = name.to_owned();
+    profile.avatar_file = avatar_file;
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&profile).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())
+}
+
 fn parse_peer(value: &str) -> Result<libp2p_identity::PeerId, String> {
     msnnext_core::parse_peer_id(value)
 }
@@ -796,6 +822,7 @@ async fn node_start(
         .account_key
         .ok_or_else(|| "account key unavailable".to_owned())?;
     let account_key_dir = data_dir.clone();
+    let profile_dir = data_dir.clone();
     let client_config = ClientConfig::desktop(config.name, data_dir, config.connect, config.relay)
         .and_then(|config| config.with_identity_bytes(identity.classic, identity.ml_dsa_seed))
         .map(|config| {
@@ -830,6 +857,39 @@ async fn node_start(
                         match picked_files::finish_save(&event_app, &path) {
                             Ok(()) => ClientEvent::AttachmentExported { path },
                             Err(message) => ClientEvent::Error { message },
+                        }
+                    }
+                    // Nome o immagine arrivati da un altro dispositivo
+                    // dell'account: il file del profilo li segue, così il
+                    // prossimo salvataggio delle impostazioni non li annulla.
+                    ClientEvent::OwnProfileChanged {
+                        display_name,
+                        avatar_changed,
+                    } => {
+                        if let Err(error) =
+                            follow_synced_profile(&profile_dir, &display_name, avatar_changed)
+                        {
+                            log::warn!("profilo sincronizzato non salvato: {error}");
+                        }
+                        ClientEvent::OwnProfileChanged {
+                            display_name,
+                            avatar_changed,
+                        }
+                    }
+                    ClientEvent::Started {
+                        peer_id,
+                        display_name,
+                        fingerprint,
+                    } => {
+                        if let Err(error) =
+                            follow_synced_profile(&profile_dir, &display_name, false)
+                        {
+                            log::warn!("profilo non aggiornato: {error}");
+                        }
+                        ClientEvent::Started {
+                            peer_id,
+                            display_name,
+                            fingerprint,
                         }
                     }
                     event => event,

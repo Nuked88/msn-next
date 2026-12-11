@@ -186,6 +186,9 @@
     | { type: 'emoticonCatalog'; emoticons: ClientEmoticon[] }
     | { type: 'emoticonOffered'; peerId: string; emoticon: ClientEmoticon }
     | { type: 'emoticonRemoved'; assetId: string }
+    | { type: 'emoticonsSynced'; emoticons: ClientEmoticon[]; removed: string[] }
+    | { type: 'ownProfileChanged'; displayName: string; avatarChanged: boolean }
+    | { type: 'notificationMutes'; mutes: Record<string, number | null> }
     | { type: 'contactAvatar'; peerId: string; dataUrl: string | null }
     | { type: 'contactLink'; link: string; qrLink: string }
     | { type: 'invite'; code: string; expiresAtMs: number }
@@ -1378,6 +1381,30 @@
     if (event.type === 'incomingAttachmentOffered') {
       incomingAttachmentOffers = [...incomingAttachmentOffers, event]
       offersMinimized = false
+      return
+    }
+    // Cambi fatti su un altro dispositivo dello stesso account.
+    if (event.type === 'emoticonsSynced') {
+      const removed = new Set(event.removed)
+      customEmoticons = customEmoticons.filter((item) => !removed.has(item.assetId))
+      for (const emoticon of event.emoticons) upsertCustomEmoticon(emoticon)
+      return
+    }
+    if (event.type === 'ownProfileChanged') {
+      displayName = event.displayName
+      localStorage.setItem('msnnext-name', event.displayName)
+      if (event.avatarChanged) {
+        void invoke<Profile | null>('profile_load')
+          .then((profile) => { if (profile) avatarDataUrl = profile.avatarDataUrl || '' })
+          .catch(() => {})
+      }
+      return
+    }
+    if (event.type === 'notificationMutes') {
+      notificationMutes = Object.fromEntries(
+        Object.entries(event.mutes).map(([conversation, until]) => [conversation, until ?? -1])
+      )
+      localStorage.setItem(notificationMutesKey, JSON.stringify(notificationMutes))
       return
     }
     if (event.type === 'emoticonRemoved') {
