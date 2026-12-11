@@ -429,6 +429,7 @@
   "toast.qrSaved": "QR saved in high quality",
   "toast.goOnlineLinkDevice": "Go online to link a device",
   "toast.goOnlineLinkThis": "Go online to link this device",
+  "toast.deviceLinkPending": "Device code received: enter your name and tap \"Link with code/QR\"",
   "toast.deviceCodeCopied": "Device code copied",
   "toast.deviceQrSaved": "Device QR saved",
   "toast.goOfflineBackup": "Go offline before creating an account backup",

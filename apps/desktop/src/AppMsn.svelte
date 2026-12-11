@@ -411,6 +411,8 @@
   let accountBackupPassword = ''
   let accountBackupBusy = false
   let devicePairingOpen = false
+  let pendingDeviceLink = ''
+  let shareAfterRecoveryCode = false
   let devicePairingMode: 'share' | 'join' = 'share'
   let devicePairingLink = ''
   let devicePairingQr = ''
@@ -1141,12 +1143,17 @@
     }
     if (event.type === 'recoveryCodeCreated') {
       // Il codice esiste solo qui, per il tempo di questa finestra.
+      hasRecoveryCode = true
       void askConfirm({
         title: $t('recovery.created.title'),
         body: $t('recovery.created.body'),
         warning: $t('recovery.created.warning'),
         showCode: event.code,
         confirmLabel: $t('recovery.created.done'),
+      }).then(() => {
+        if (!shareAfterRecoveryCode) return
+        shareAfterRecoveryCode = false
+        void shareDevicePairing()
       })
       return
     }
@@ -1334,7 +1341,7 @@
       return
     }
     if (event.type === 'ready') {
-      if (contacts.length === 0) void openContacts()
+      if (contacts.length === 0 && !devicePairingOpen) void openContacts()
       return
     }
     running = false
@@ -1542,13 +1549,19 @@
     await invoke('node_revoke_device', { peerId: device.peerId, recoveryCode }).catch((error) => showToast(String(error)))
   }
 
-  async function createRecoveryCode() {
+  async function createRecoveryCode(): Promise<boolean> {
     if (!await askConfirm({
       title: $t('recovery.create.title'),
       body: $t('recovery.create.body'),
       confirmLabel: $t('recovery.create.confirm'),
-    })) return
-    await invoke('node_create_recovery_code').catch((error) => showToast(String(error)))
+    })) return false
+    try {
+      await invoke('node_create_recovery_code')
+      return true
+    } catch (error) {
+      showToast(String(error))
+      return false
+    }
   }
 
   async function recoverAccount() {
@@ -2111,6 +2124,21 @@
   let pendingContactLink = ''
 
   function handleOpenUrls(urls: string[]) {
+    // QR del dispositivo letto con la fotocamera di sistema: apre il
+    // collegamento con il codice già inserito (dal setup serve prima il nome).
+    const deviceLink = urls.find((url) => url.startsWith('msnnext://device/'))
+    if (deviceLink) {
+      if (running && !setupOpen) {
+        pendingDeviceLink = deviceLink
+        joinDevicePairing()
+      } else if (devicePairingOpen && devicePairingMode === 'join') {
+        devicePairingLink = deviceLink
+      } else {
+        pendingDeviceLink = deviceLink
+        showToast($t('toast.deviceLinkPending'))
+      }
+      return
+    }
     const link = urls.find((url) => url.startsWith('msnnext://add/'))
     if (!link) return
     pendingContactLink = link
@@ -2232,8 +2260,9 @@
       return
     }
     if (!hasRecoveryCode) {
-      // Senza chiave principale non si certifica nessun dispositivo.
-      await createRecoveryCode()
+      // Senza chiave principale non si certifica nessun dispositivo: la si
+      // crea e, chiusa la finestra del codice, si mostra subito il QR.
+      shareAfterRecoveryCode = await createRecoveryCode()
       return
     }
     devicePairingMode = 'share'
@@ -2256,7 +2285,8 @@
     }
     devicePairingFromSetup = fromSetup
     devicePairingMode = 'join'
-    devicePairingLink = ''
+    devicePairingLink = pendingDeviceLink
+    pendingDeviceLink = ''
     devicePairingQr = ''
     devicePairingBusy = false
     devicePairingOpen = true
@@ -2270,8 +2300,21 @@
       showToast($t('setup.nameFirst'))
       return
     }
-    if (!running) await startNode()
-    if (!running) return
+    // node_start ritorna prima che il nodo sia partito: `running` arriva con
+    // l'evento `started`. Senza aspettarlo il pairing non si apriva e
+    // `started` chiudeva il setup, lasciando un account vuoto.
+    if (!running) {
+      await startNode()
+      starting = true
+      try {
+        await waitForStart(60_000)
+      } catch (error) {
+        showToast(String(error))
+        return
+      } finally {
+        starting = false
+      }
+    }
     setupOpen = false
     joinDevicePairing(true)
   }
@@ -3073,7 +3116,7 @@
         <button class="primary-button wide" disabled={starting || !displayName.trim()} onclick={() => startNode()}>
           {starting ? $t('setup.connecting') : $t('setup.goOnline')}
         </button>
-        <button class="secondary-button wide" onclick={linkDeviceFromSetup}><Link2 size={14} /> {$t('setup.linkDevice')}</button>
+        <button class="secondary-button wide" disabled={starting} onclick={linkDeviceFromSetup}><Link2 size={14} /> {$t('setup.linkDevice')}</button>
         <button class="secondary-button wide" onclick={prepareAccountBackupImport}><Upload size={14} /> {$t('setup.restore')}</button>
         <small class="modal-foot">{$t('setup.foot')}</small>
       </div>
