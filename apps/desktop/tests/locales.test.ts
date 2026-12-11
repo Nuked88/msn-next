@@ -18,7 +18,7 @@ test('le traduzioni usano gli stessi segnaposto', () => {
 })
 
 test('ogni chiave usata dalla UI esiste', () => {
-  const source = ['../src/AppMsn.svelte', '../src/lib/AppLock.svelte', '../src/lib/AppLockSettings.svelte']
+  const source = ['../src/AppMsn.svelte', '../src/lib/AppLock.svelte', '../src/lib/AppLockSettings.svelte', '../src/lib/PinSetup.svelte', '../src/lib/PinPad.svelte']
     .map(read)
     .join('\n')
   const used = new Set([...source.matchAll(/\$t\('([^']+)'/g)].map((match) => match[1]))

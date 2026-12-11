@@ -12,6 +12,8 @@ export type LockStatus = {
 
 export type UnlockOutcome = 'unlocked' | 'restart'
 
+export type PinSetupMode = 'set' | 'change' | 'disable' | 'duress' | 'duressRemove'
+
 export const lockAfterChoices = [0, 60, 300, 900, 3600] as const
 
 export const disabledLockStatus: LockStatus = {
