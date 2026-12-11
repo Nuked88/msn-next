@@ -864,3 +864,19 @@
 .settings-row input[type="checkbox"]:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 
 .contact-name-row input { height: var(--control-h); font-size: 0.6875rem; }
+
+/* Schede allegato: stessa larghezza per tutte, icona tonda di misura fissa
+   (la regola generica `.file-line > span { flex: 1 }` la allargava a ovale). */
+.message-line.file-message .bubble { width: min(300px, 84%); max-width: none; }
+.bubble .file-line { width: 100%; min-height: 54px; gap: 11px; padding: 8px 10px; }
+.bubble .file-line > .file-icon {
+  width: 40px;
+  min-width: 40px;
+  height: 40px;
+  flex: 0 0 40px;
+}
+.bubble .file-line > span:not(.file-icon) { flex: 1 1 auto; min-width: 0; }
+.bubble .file-line > svg:last-child { flex: 0 0 auto; opacity: 0.8; }
+.bubble .file-line b { font-size: 0.65625rem; }
+.bubble .file-line small { font-size: 0.59375rem; }
+.message-line.file-message .bubble:has(.file-line.has-preview) { width: auto; max-width: min(300px, 84%); }
