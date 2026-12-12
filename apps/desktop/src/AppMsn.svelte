@@ -3675,7 +3675,7 @@
                 <p>{$t('settings.profile.body')}</p>
               </header>
               <div class="profile-settings-editor">
-                <div class="profile-editor-avatar avatar-shell">
+                <div class="profile-editor-avatar avatar-shell" style={hue(peerId)}>
                   {#if avatarDataUrl}<img src={avatarDataUrl} alt={$t('settings.profile.picture')} />{:else}<span>{displayName.slice(0, 1).toUpperCase()}</span>{/if}
                 </div>
                 <div class="profile-avatar-copy">

@@ -1272,3 +1272,99 @@
   .contact-requests { top: auto; bottom: calc(var(--tabbar-h) + 12px + env(safe-area-inset-bottom, 0px)); left: 12px; right: 12px; }
   .mobile-chat-open .contact-requests { bottom: calc(80px + env(safe-area-inset-bottom, 0px)); }
 }
+
+/* =====================================================================
+   Giro critico (12 dic): impostazioni a schede raggruppate, dettagli più
+   puliti, avviso richieste che non copre niente.
+   ===================================================================== */
+
+/* Avviso richiesta: in basso nella colonna chat, non sopra conversazione o dettagli. */
+.contact-requests {
+  top: auto;
+  right: auto;
+  left: calc(var(--nav-w) + 12px);
+  bottom: 16px;
+  width: 296px;
+  max-width: none;
+}
+
+/* Impostazioni: intestazione sottile e contenuti a gruppi in schede. */
+.settings-page .modal.settings-modal { grid-template-rows: 64px minmax(0, 1fr) 62px; }
+.settings-page .settings-header { min-height: 0; padding: 0 56px 0 28px; }
+.settings-page .modal-close { top: 14px; right: 16px; }
+.settings-page .settings-content { background: color-mix(in srgb, var(--surface-soft) 60%, var(--surface)); }
+.settings-page .settings-panel { width: min(100%, 720px); padding: 26px 32px 36px; }
+.settings-panel-heading { margin-bottom: 18px; }
+.settings-panel-heading h3 { font-size: 0.9375rem; letter-spacing: -0.01em; }
+
+.settings-list,
+.settings-empty,
+.settings-subsection,
+.update-status-panel,
+.profile-settings-editor {
+  margin: 0 0 14px;
+  border: 1px solid var(--line-soft);
+  border-radius: 16px;
+  background: var(--surface-raised);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--text-strong) 5%, transparent);
+}
+
+.settings-list { padding: 0 16px; }
+.settings-list .settings-row + .settings-row { border-top: 1px solid var(--line-soft); }
+.settings-row { padding: 12px 0 !important; border-bottom: 0 !important; }
+.settings-empty { min-height: 0; padding: 26px 20px; }
+.settings-empty > svg { width: 34px; height: 34px; padding: 7px; border-radius: 12px; color: var(--blue-strong); background: color-mix(in srgb, var(--blue) 12%, var(--surface)); }
+.settings-subsection { padding: 16px; }
+.settings-subsection .settings-action-row { margin-top: 12px; }
+.update-status-panel { padding: 16px; }
+.settings-action-row { justify-content: flex-start; margin: 0 0 18px; }
+
+.security-settings-row {
+  margin: 0 0 14px;
+  padding: 12px 16px;
+  border: 1px solid var(--line-soft);
+  border-radius: 16px;
+  background: var(--surface-raised);
+}
+
+.profile-settings-editor { display: flex; align-items: center; gap: 16px; padding: 16px; }
+.profile-editor-avatar,
+.profile-editor-avatar > span,
+.profile-editor-avatar > img { border-radius: 50%; }
+.profile-editor-avatar > span { font-size: 1.5rem; }
+.profile-settings-editor + .settings-field,
+.settings-field { margin-top: 6px !important; }
+
+.settings-page .settings-footer { background: var(--surface); border-top-color: var(--line-soft); }
+
+/* Campi di testo coerenti ovunque. */
+.modal input:not([type="checkbox"]):not([type="radio"]),
+.details-pane input,
+.settings-content select {
+  border-color: var(--line);
+  border-radius: 10px;
+  color: var(--text-strong);
+  background-color: var(--input);
+}
+
+.modal input:focus,
+.details-pane input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue) 14%, transparent); outline: 0; }
+
+/* Pannello dettagli */
+.details-pane { border-left: 1px solid var(--line-soft); }
+.details-pane > header { background: transparent; border-bottom-color: var(--line-soft); }
+.detail-profile { padding: 22px 16px 18px; }
+.detail-profile .profile-avatar { width: 84px; height: 84px; }
+.detail-profile .profile-avatar > span { font-size: 1.75rem; }
+.detail-profile > strong { font-size: 0.9375rem; }
+.detail-section { margin: 0 12px 12px; padding: 12px 14px; border: 1px solid var(--line-soft); border-radius: 16px; background: var(--surface-raised); }
+.detail-section h3 { margin-top: 0; }
+.identity-detail code { border-radius: 10px; }
+.contact-name-row input { height: 34px; padding: 0 10px; border: 1px solid var(--line); }
+
+@media (max-width: 720px) {
+  .contact-requests { left: 12px; right: 12px; width: auto; top: calc(max(env(safe-area-inset-top, 0px), 28px) + 104px); bottom: auto; }
+  .settings-page .modal.settings-modal { grid-template-rows: auto minmax(0, 1fr) auto; }
+  .settings-page .settings-header { padding: 10px 16px 8px; }
+  .settings-page .settings-panel { padding: 14px 14px 28px; }
+}
