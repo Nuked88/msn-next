@@ -42,6 +42,8 @@
     LogOut,
     LockKeyhole,
     ArrowLeft,
+    UserRoundX,
+    Bell,
     Ellipsis,
     EllipsisVertical,
     SquarePen,
@@ -515,6 +517,8 @@
   // Navigazione mobile "lista prima": la lista chat è la schermata principale,
   // una conversazione si apre a tutto schermo e il tasto indietro torna alla lista.
   let mobileChatOpen = false
+  let editingContactName = false
+  let profileMuteMenu = false
   // Sezioni principali: barra laterale su desktop, barra in basso su mobile.
   let view: 'chats' | 'contacts' | 'settings' = 'chats'
   // Su mobile le impostazioni partono dall'elenco delle sezioni.
@@ -597,6 +601,8 @@
     return items.filter((item) => rosterFilter !== 'unread' || item.unread > 0).sort((a, b) => b.lastMs - a.lastMs || Number(b.online) - Number(a.online) || a.name.localeCompare(b.name))
   })()
   $: if (!profileOpen && view === 'settings') view = 'chats'
+  $: sharedFiles = messages.filter((message) => message.kind === 'file' && !message.deleted && message.attachmentId).reverse()
+  $: if (!detailsOpen) { editingContactName = false; profileMuteMenu = false }
   $: chatItems = rosterItems.filter((item) => item.lastMs > 0 || item.unread > 0 || item.key === selectedPeerId || item.key === groupConversationKey(selectedGroupId))
   $: directoryContacts = [...visibleContacts].sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name))
   $: directoryGroups = chatGroups.filter((group) => group.name.toLocaleLowerCase().includes(searchQuery.trim().toLocaleLowerCase()))
@@ -3241,45 +3247,75 @@
             <header><strong>{$t('details.title')}</strong><button aria-label={$t('details.close')} onclick={() => detailsOpen = false}><X size={17} /></button></header>
             <div class="detail-profile">
               <div class="avatar-shell profile-avatar" class:group-avatar={!!activeGroup} style={hue(activeGroup?.id || activeContact?.peerId || peerId)}>
-                {#if activeGroup}<UsersRound size={25} />{:else}{#if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else if !activeContact && avatarDataUrl}<img src={avatarDataUrl} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase() || displayName.slice(0, 1).toUpperCase()}</span>{/if}<i class:online={activeContact?.online || running}></i>{/if}
+                {#if activeGroup}<UsersRound size={30} />{:else}{#if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase() || '?'}</span>{/if}<i class:online={activeContact?.online} data-status={activeContact?.online ? (contactStatuses[activeContact.peerId] || 'online') : 'offline'}></i>{/if}
               </div>
-              <strong>{activeGroup?.name || activeContact?.name || displayName}</strong>
-              <small>{activeGroup ? $t('roster.participants', { count: activeGroup.members.length }) : activeContact ? (activeContact.online ? $t('profile.available') : $t('profile.offline')) : (running ? $t('details.online') : $t('profile.offline'))}</small>
+              {#if activeContact && editingContactName}
+                <form class="detail-name-edit" onsubmit={(event) => { event.preventDefault(); void renameContact().then(() => editingContactName = false) }}>
+                  <!-- svelte-ignore a11y_autofocus -->
+                  <input bind:value={contactName} maxlength="64" placeholder={activeContact.name} aria-label={$t('details.displayName')} autofocus />
+                  <button type="submit" class="primary-button">{$t('details.save')}</button>
+                  <button type="button" class="secondary-button" onclick={() => { editingContactName = false; contactName = activeContact?.name || '' }}>{$t('settings.footer.cancel')}</button>
+                </form>
+              {:else}
+                <strong class="detail-name">
+                  {activeGroup?.name || activeContact?.name}
+                  {#if activeContact}<button class="detail-name-pencil" aria-label={$t('details.rename')} title={$t('details.rename')} onclick={() => { contactName = activeContact?.name || ''; editingContactName = true }}><Pencil size={14} /></button>{/if}
+                </strong>
+              {/if}
+              <small class="presence" data-status={activeContact?.online ? (contactStatuses[activeContact.peerId] || 'online') : activeGroup ? '' : 'offline'}>
+                {activeGroup ? $t('roster.participants', { count: activeGroup.members.length }) : activeContact?.online ? $t(`status.${contactStatuses[activeContact.peerId] || 'online'}`) : $t('profile.offline')}
+              </small>
+              {#if activeContact}
+                {@const muteKey = peerConversationKey(activeContact.peerId)}
+                <div class="detail-actions">
+                  <button disabled={!ready} onclick={sendNudge}><span><Zap size={18} /></span>{$t('composer.nudge')}</button>
+                  {#if isConversationMuted(muteKey)}
+                    <button class="on" onclick={() => unmuteConversation(muteKey)}><span><BellOff size={18} /></span>{$t('details.unmuteNotif')}</button>
+                  {:else}
+                    <button onclick={() => profileMuteMenu = !profileMuteMenu}><span><Bell size={18} /></span>{$t('details.muteNotif')}</button>
+                  {/if}
+                  <button onclick={() => document.querySelector('.detail-files')?.scrollIntoView({ behavior: 'smooth' })} disabled={!sharedFiles.length}><span><Paperclip size={18} /></span>{sharedFiles.length ? `${$t('details.files')} · ${sharedFiles.length}` : $t('details.files')}</button>
+                </div>
+                {#if profileMuteMenu}
+                  <div class="detail-mute-options">
+                    <button onclick={() => { profileMuteMenu = false; void muteConversation(muteKey, 3600000) }}>{$t('details.mute1h')}</button>
+                    <button onclick={() => { profileMuteMenu = false; void muteConversation(muteKey, 28800000) }}>{$t('details.mute8h')}</button>
+                    <button onclick={() => { profileMuteMenu = false; void muteConversation(muteKey, null) }}>{$t('details.muteAlways')}</button>
+                  </div>
+                {/if}
+              {/if}
             </div>
-            <section class="detail-section">
-              <h3>{$t('details.security')}</h3>
-              <div class="detail-row">
-                <span><ShieldCheck size={18} /></span>
-                <p><strong>{$t('details.protectedConv')}</strong><small>{ready ? $t('details.protectedOn') : $t('details.protectedOff')}</small></p>
-                <i class:active={ready}></i>
-              </div>
-              <div class="detail-row">
-                <span><Activity size={18} /></span>
-                <p><strong>{$t('details.directConn')}</strong><small>{activeContact?.online ? $t('details.directOn') : $t('details.directOff')}</small></p>
-                <i class:active={activeContact?.online}></i>
-              </div>
-              <details class="technical-details">
-                <summary>{$t('details.technical')}</summary>
-                <p>{$t('details.crypto')}</p>
-              </details>
-            </section>
-            <section class="detail-section identity-detail">
-              <h3>{activeContact ? $t('details.contactIdentity') : $t('details.yourIdentity')}</h3>
-              <code>{activeContact?.fingerprint || ownFingerprint || $t('details.identityAfterStart')}</code>
-              <small>{$t('details.compareIdentity')}</small>
-              <button disabled={!running || linkRequested} onclick={openContacts}><QrCode size={15} /> {$t('details.showQr')}</button>
-            </section>
             {#if activeContact}
-              <section class="detail-section contact-management">
-                <h3>{$t('details.contactManagement')}</h3>
-                <div class="contact-name-editor">
-                  <label for="contact-display-name">{$t('details.displayName')}</label>
-                  <div class="contact-name-row"><input id="contact-display-name" bind:value={contactName} maxlength="64" placeholder={activeContact.name} /><button onclick={renameContact}><Pencil size={14} /> {$t('details.save')}</button></div>
+              <section class="detail-section">
+                <h3>{$t('details.security')}</h3>
+                <div class="detail-row">
+                  <span class:ok={ready}><ShieldCheck size={18} /></span>
+                  <p><strong>{ready ? $t('details.e2eOn') : $t('details.e2eWaiting')}</strong><small>{ready ? $t('details.e2eOnHint') : $t('details.e2eWaitingHint', { name: activeContact.name })}</small></p>
                 </div>
-                <div class="contact-danger-zone">
-                  <button onclick={clearConversation}><Trash2 size={14} /><span><strong>{$t('details.clearHistory')}</strong><small>{$t('details.clearHistoryHint')}</small></span></button>
-                  <button class="danger-button" onclick={deleteContact}><Trash2 size={14} /><span><strong>{$t('details.removeContact')}</strong><small>{$t('details.removeContactHint')}</small></span></button>
+                <div class="identity-codes">
+                  <div><small>{$t('details.theirCode', { name: activeContact.name })}</small><code>{activeContact.fingerprint}</code></div>
+                  <div><small>{$t('details.yourCode')}</small><code>{ownFingerprint || $t('details.identityAfterStart')}</code></div>
                 </div>
+                <p class="identity-hint">{$t('details.compareHint', { name: activeContact.name })}</p>
+                <details class="technical-details">
+                  <summary>{$t('details.technical')}</summary>
+                  <p>{$t('details.crypto')}</p>
+                </details>
+              </section>
+              {#if sharedFiles.length}
+                <section class="detail-section detail-files">
+                  <h3>{$t('details.sharedFiles')}</h3>
+                  {#each sharedFiles.slice(0, 8) as file (file.id)}
+                    <button class="detail-file" onclick={() => openAttachment(file)}>
+                      {#if file.attachmentId && attachmentPreviews[file.attachmentId]}<img src={attachmentPreviews[file.attachmentId]} alt="" />{:else}<span><Paperclip size={15} /></span>{/if}
+                      <span><strong>{file.body}</strong><small>{file.mine ? $t('details.fileSent') : $t('details.fileReceived')} · {file.timestampMs ? shortTime(file.timestampMs) : file.time}</small></span>
+                    </button>
+                  {/each}
+                </section>
+              {/if}
+              <section class="detail-section detail-danger">
+                <button onclick={clearConversation}><Trash2 size={16} />{$t('details.clearHistory')}</button>
+                <button class="danger" onclick={deleteContact}><UserRoundX size={16} />{$t('details.removeContact')}</button>
               </section>
             {/if}
             {#if activeGroup}
@@ -3323,7 +3359,6 @@
                 <button class="danger-button" onclick={deleteChatGroup}><Trash2 size={14} /> {$t('details.removeGroup')}</button>
               </section>
             {/if}
-            <div class="privacy-note"><LockKeyhole size={14} /><span>{$t('details.privacy')}</span></div>
           </aside>
         {/if}
       </div>

@@ -613,5 +613,22 @@
   "roster.filter.unread": "Unread",
   "requests.view": "View",
   "conv.more": "More actions",
-  "status.editProfile": "Edit profile"
+  "status.editProfile": "Edit profile",
+  "details.rename": "Rename",
+  "details.muteNotif": "Mute",
+  "details.unmuteNotif": "Unmute",
+  "details.files": "Files",
+  "details.mute1h": "For 1 hour",
+  "details.mute8h": "For 8 hours",
+  "details.muteAlways": "Until I turn them back on",
+  "details.e2eOn": "End-to-end encrypted",
+  "details.e2eOnHint": "Only you and this contact can read the messages.",
+  "details.e2eWaiting": "Encrypted channel waiting",
+  "details.e2eWaitingHint": "It starts as soon as {name} is online.",
+  "details.theirCode": "{name}'s code",
+  "details.yourCode": "Your code",
+  "details.compareHint": "Compare them with {name} by voice or in person: if their device shows the same two codes, nobody is in the middle.",
+  "details.sharedFiles": "Shared files",
+  "details.fileSent": "Sent",
+  "details.fileReceived": "Received"
 }

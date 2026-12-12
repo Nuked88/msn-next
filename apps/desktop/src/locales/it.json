@@ -613,5 +613,22 @@
   "roster.filter.unread": "Non lette",
   "requests.view": "Vedi",
   "conv.more": "Altre azioni",
-  "status.editProfile": "Modifica profilo"
+  "status.editProfile": "Modifica profilo",
+  "details.rename": "Rinomina",
+  "details.muteNotif": "Silenzia",
+  "details.unmuteNotif": "Riattiva",
+  "details.files": "File",
+  "details.mute1h": "Per 1 ora",
+  "details.mute8h": "Per 8 ore",
+  "details.muteAlways": "Finché non le riattivo",
+  "details.e2eOn": "Cifrata end-to-end",
+  "details.e2eOnHint": "Solo tu e questo contatto potete leggere i messaggi.",
+  "details.e2eWaiting": "Canale cifrato in attesa",
+  "details.e2eWaitingHint": "Si attiva appena {name} è online.",
+  "details.theirCode": "Codice di {name}",
+  "details.yourCode": "Il tuo codice",
+  "details.compareHint": "Confrontali con {name} a voce o di persona: se sul suo dispositivo vede gli stessi due codici, nessuno si è messo in mezzo.",
+  "details.sharedFiles": "File condivisi",
+  "details.fileSent": "Inviato",
+  "details.fileReceived": "Ricevuto"
 }
