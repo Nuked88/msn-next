@@ -1,7 +1,8 @@
 <script lang="ts">
   // Pallini + tastierino numerico, usati dalla schermata di blocco e da quella
   // per impostare il PIN. Funziona anche con la tastiera fisica (campo nascosto
-  // sempre a fuoco): Invio conferma, Backspace cancella.
+  // sempre a fuoco): Invio conferma, Backspace cancella. `inputmode="none"`
+  // evita che su Android si apra la tastiera di sistema sopra il tastierino.
   import { Delete } from '@lucide/svelte'
   import { onMount, tick, type Snippet } from 'svelte'
   import { t } from './i18n'
@@ -27,7 +28,11 @@
   let input: HTMLInputElement | undefined = $state()
   const dots = $derived(expected || Math.max(4, value.length))
 
+  // Su touch il campo nascosto non prende il fuoco: si usa solo il tastierino.
+  const touch = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches
+
   export function focus() {
+    if (touch) return
     void tick().then(() => input?.focus())
   }
 
@@ -63,7 +68,7 @@
       bind:this={input}
       value={value}
       type="password"
-      inputmode="numeric"
+      inputmode="none"
       autocomplete="off"
       maxlength={expected || maxLength}
       {disabled}

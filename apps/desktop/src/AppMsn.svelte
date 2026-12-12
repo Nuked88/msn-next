@@ -457,6 +457,7 @@
   let lockIntroOpen = false
   let lockSetupFromIntro = false
   let hiddenAt: number | null = null
+  let privacyCover = false
   let autoLockTimer: ReturnType<typeof setTimeout> | undefined
   let avatarDataUrl = ''
   let previewSentImages = true
@@ -1113,6 +1114,9 @@
   // background possono essere sospesi.
   function windowHidden() {
     if (!lockStatus.enabled || appLocked) return
+    // Copre subito le chat: al ritorno restano nascoste finché non si decide
+    // se bloccare (anche nell'anteprima delle app recenti su Android).
+    privacyCover = true
     hiddenAt ??= Date.now()
     if (autoLockTimer) clearTimeout(autoLockTimer)
     if (lockStatus.lockAfterSecs === 0) void lockNow()
@@ -1122,8 +1126,13 @@
   function windowShown() {
     if (autoLockTimer) clearTimeout(autoLockTimer)
     autoLockTimer = undefined
-    if (lockStatus.enabled && !appLocked && shouldLockAfter(hiddenAt, Date.now(), lockStatus.lockAfterSecs)) void lockNow()
+    if (lockStatus.enabled && !appLocked && shouldLockAfter(hiddenAt, Date.now(), lockStatus.lockAfterSecs)) {
+      // La schermata di blocco appare subito, senza aspettare il backend.
+      appLocked = true
+      void lockNow()
+    }
     hiddenAt = null
+    privacyCover = false
   }
 
   function handleUnlock(outcome: UnlockOutcome) {
@@ -3869,7 +3878,7 @@
 
 {#if appLocked}
   <AppLock status={lockStatus} name={displayName} avatar={avatarDataUrl} onunlock={handleUnlock} />
-{:else if !lockChecked}
+{:else if !lockChecked || privacyCover}
   <div class="app-lock-cover" aria-hidden="true"></div>
 {/if}
 

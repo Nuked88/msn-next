@@ -34,8 +34,28 @@
   onMount(() => {
     if (status.retryAfterMs > 0) waitUntil = Date.now() + status.retryAfterMs
     const timer = setInterval(() => now = Date.now(), 500)
-    if (status.biometric) void unlockWithFingerprint()
-    return () => clearInterval(timer)
+    let stopped = false
+    let unlisten = () => {}
+    if (status.biometric) {
+      // L'impronta si chiede solo con l'app in primo piano e la schermata di
+      // blocco già disegnata: il prompt di sistema è trasparente e, chiesto
+      // prima, lascerebbe vedere le chat sotto.
+      const prompt = () => {
+        if (document.visibilityState !== 'visible') return
+        unlisten()
+        requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => {
+          if (!stopped && document.visibilityState === 'visible') void unlockWithFingerprint()
+        }, 250)))
+      }
+      document.addEventListener('visibilitychange', prompt)
+      unlisten = () => document.removeEventListener('visibilitychange', prompt)
+      prompt()
+    }
+    return () => {
+      stopped = true
+      unlisten()
+      clearInterval(timer)
+    }
   })
 
   $effect(() => {
