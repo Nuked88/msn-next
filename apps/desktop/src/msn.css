@@ -2078,7 +2078,8 @@ button:disabled {
   background: var(--surface-sunken);
 }
 
-.message-editor:empty::before {
+.message-editor:empty::before,
+.message-editor.is-empty::before {
   color: var(--faint);
   content: attr(data-placeholder);
   pointer-events: none;

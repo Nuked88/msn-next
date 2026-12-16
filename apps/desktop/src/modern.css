@@ -1519,3 +1519,84 @@
   .keyboard-open .modal-backdrop.settings-page { bottom: 0; }
   .keyboard-open .modal { max-height: calc(100vh - max(var(--safe-top), 28px) - 4px); }
 }
+
+/* Emoticon su mobile: pannello al posto della tastiera, sotto la barra di
+   scrittura (che resta visibile), non più un foglio sopra la chat. */
+@media (max-width: 720px) {
+  .composer-wrap:has(.emoji-panel) { display: flex; flex-direction: column; }
+  .emoji-picker.emoji-panel {
+    position: static;
+    order: 10;
+    width: auto;
+    height: min(300px, 42vh);
+    max-height: none;
+    margin: 8px calc(-8px - var(--safe-right)) calc(-10px - var(--safe-bottom)) calc(-8px - var(--safe-left));
+    padding-bottom: var(--safe-bottom);
+    border-width: 1px 0 0;
+    border-radius: 0;
+    box-shadow: none;
+    animation: none;
+    overscroll-behavior: contain;
+  }
+  .emoji-panel > header { padding: 6px 12px; }
+  .emoji-panel > header small,
+  .emoji-panel > p { display: none; }
+  .emoji-panel .emoji-grid { grid-template-columns: repeat(auto-fill, minmax(52px, 1fr)); gap: 4px; padding: 6px 8px; }
+  .emoji-panel .emoji-grid button { height: 52px; border-color: transparent; background: transparent; }
+  .emoji-panel .emoji-grid button span { font-size: 1.625rem; }
+  .emoji-panel .emoji-grid button small { font-size: 7px; opacity: 0.7; }
+  .emoji-panel .emoji-section-label { padding-top: 4px; }
+}
+
+/* ---------- Markdown nei messaggi ---------- */
+.bubble > .message-md {
+  color: var(--text-strong);
+  font-size: 0.75rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.message-line.mine .bubble > .message-md { color: var(--on-accent); }
+.message-md > :first-child { margin-top: 0; }
+.message-md > :last-child { margin-bottom: 0; }
+.message-md p { margin: 0 0 0.45em; white-space: pre-wrap; }
+.message-md .md-heading { margin: 0.5em 0 0.3em; font-weight: 700; line-height: 1.25; }
+.message-md .md-h1 { font-size: 1.2em; }
+.message-md .md-h2 { font-size: 1.1em; }
+.message-md .md-h3 { font-size: 1em; }
+.message-md ul,
+.message-md ol { margin: 0.2em 0 0.5em; padding-left: 1.4em; }
+.message-md li { margin: 0.1em 0; }
+.message-md li::marker { color: color-mix(in srgb, currentColor 65%, transparent); }
+.message-md blockquote {
+  margin: 0.3em 0 0.5em;
+  padding: 0.1em 0 0.1em 0.7em;
+  border-left: 3px solid color-mix(in srgb, currentColor 35%, transparent);
+  opacity: 0.9;
+}
+.message-md hr { margin: 0.6em 0; border: 0; border-top: 1px solid color-mix(in srgb, currentColor 25%, transparent); }
+.bubble .md-code,
+.message-md .md-pre {
+  font-family: ui-monospace, "Cascadia Code", Consolas, "Roboto Mono", monospace;
+  font-size: 0.92em;
+  border-radius: 6px;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.bubble .md-code { padding: 0.05em 0.35em; }
+.message-md .md-pre {
+  margin: 0.3em 0 0.5em;
+  padding: 0.6em 0.75em;
+  overflow-x: auto;
+  white-space: pre;
+  overflow-wrap: normal;
+  line-height: 1.4;
+}
+.message-md .md-pre code { font: inherit; }
+.bubble .md-link {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 55%, transparent);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.message-line:not(.mine) .bubble .md-link { color: var(--blue-strong); }
+.bubble del { opacity: 0.75; }

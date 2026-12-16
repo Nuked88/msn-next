@@ -212,6 +212,9 @@ jobs:
           BASE="msnnext-cli_${VERSION}_${{ matrix.artifact }}"
           case "${{ matrix.artifact }}" in
             windows-x64)
+              # Il perl di Git Bash non ha i moduli che servono a compilare
+              # OpenSSL (SQLCipher): si usa quello di Strawberry del runner.
+              export OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe
               cargo build --release --locked -p msnnext
               cp target/release/msnnext.exe "out/$BASE.exe"
               ;;

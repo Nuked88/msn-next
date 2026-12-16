@@ -50,15 +50,32 @@ export function textIndexAtByteOffset(text: string, offset: number) {
   return index
 }
 
+const BUILTIN_MATCHER = new RegExp(`(${BUILTIN_EMOTICONS
+  .map((item) => item.shortcut.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  .join('|')})`, 'g')
+const WORD = /[\p{L}\p{N}]/u
+
+/**
+ * Emoticon predefinite nel testo. Una scorciatoia che comincia (o finisce) con
+ * una lettera o una cifra vale solo se non è attaccata a un'altra lettera o
+ * cifra da quel lato: così "Nota:Domani" non diventa "Nota😄omani" e "punto8)"
+ * resta testo, mentre "ciao:)" funziona ancora.
+ */
 export function builtinMessageParts<Custom>(text: string): MessagePart<Custom>[] {
-  const escaped = BUILTIN_EMOTICONS
-    .map((item) => item.shortcut.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-    .join('|')
-  const matcher = new RegExp(`(${escaped})`, 'g')
-  return text.split(matcher).filter(Boolean).map((part) => ({
-    text: part,
-    emoticon: BUILTIN_EMOTICONS.find((item) => item.shortcut === part),
-  }))
+  const parts: MessagePart<Custom>[] = []
+  let cursor = 0
+  for (const match of text.matchAll(BUILTIN_MATCHER)) {
+    const shortcut = match[0]
+    const start = match.index ?? 0
+    const end = start + shortcut.length
+    if (WORD.test(shortcut[0]) && WORD.test(text[start - 1] || '')) continue
+    if (WORD.test(shortcut[shortcut.length - 1]) && WORD.test(text[end] || '')) continue
+    if (start > cursor) parts.push({ text: text.slice(cursor, start) })
+    parts.push({ text: shortcut, emoticon: BUILTIN_EMOTICONS.find((item) => item.shortcut === shortcut) })
+    cursor = end
+  }
+  if (cursor < text.length) parts.push({ text: text.slice(cursor) })
+  return parts
 }
 
 /** Divide il testo in parti: testo, emoticon predefinite e personalizzate. */
@@ -90,4 +107,59 @@ export function messageParts<Custom extends { assetId: string; aliases?: string[
 export function prependOlderMessages<Message extends { id: string }>(current: Message[], older: Message[]) {
   const known = new Set(current.map((message) => message.id))
   return [...older.filter((message) => !known.has(message.id)), ...current]
+}
+
+// Segnaposto (area d'uso privato Unicode) per le emoticon personalizzate,
+// che il core indica per posizione: il markdown sposterebbe le posizioni.
+const PLACEHOLDER_BASE = 0xe000
+
+export type PreparedMessage<Custom> = {
+  /** Testo con le emoticon personalizzate al posto dei segnaposto. */
+  text: string
+  slots: { text: string; custom?: Custom }[]
+}
+
+export function prepareMessageText<Custom extends { assetId: string; aliases?: string[] }>(
+  body: string,
+  spans: EmoticonSpan[],
+  available: Custom[],
+): PreparedMessage<Custom> {
+  // Un carattere privato già nel testo non deve fingersi un segnaposto.
+  const clean = (value: string) => value.replace(/[\ue000-\uf8ff]/g, '\ufffd')
+  const slots: PreparedMessage<Custom>['slots'] = []
+  let text = ''
+  let cursor = 0
+  for (const span of [...spans].sort((a, b) => a.start - b.start)) {
+    const start = textIndexAtByteOffset(body, span.start)
+    const end = textIndexAtByteOffset(body, span.end)
+    if (start < cursor || end <= start || slots.length >= 6000) continue
+    const custom = available.find((item) => item.assetId === span.assetId)
+      ?? available.find((item) => item.aliases?.includes(span.assetId))
+    text += clean(body.slice(cursor, start)) + String.fromCharCode(PLACEHOLDER_BASE + slots.length)
+    slots.push({ text: body.slice(start, end), custom })
+    cursor = end
+  }
+  return { text: text + clean(body.slice(cursor)), slots }
+}
+
+/** Parti di un pezzo di testo semplice: testo, segnaposto e emoticon predefinite. */
+export function textParts<Custom>(text: string, slots: PreparedMessage<Custom>['slots']): MessagePart<Custom>[] {
+  if (!slots.length) return builtinMessageParts(text)
+  const parts: MessagePart<Custom>[] = []
+  let cursor = 0
+  for (let index = 0; index < text.length; index++) {
+    const slot = slots[text.charCodeAt(index) - PLACEHOLDER_BASE]
+    if (!slot) continue
+    parts.push(...builtinMessageParts<Custom>(text.slice(cursor, index)))
+    parts.push(slot.custom ? { text: slot.text, custom: slot.custom } : { text: slot.text })
+    cursor = index + 1
+  }
+  parts.push(...builtinMessageParts<Custom>(text.slice(cursor)))
+  return parts
+}
+
+/** Testo letterale (codice, indirizzi): i segnaposto tornano la scorciatoia. */
+export function restoreSlots<Custom>(text: string, slots: PreparedMessage<Custom>['slots']) {
+  if (!slots.length) return text
+  return text.replace(/[\ue000-\uf8ff]/g, (character) => slots[character.charCodeAt(0) - PLACEHOLDER_BASE]?.text ?? character)
 }

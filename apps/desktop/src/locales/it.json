@@ -78,6 +78,7 @@
   "convEmpty.groupWait": "La chat sarà disponibile quando almeno un partecipante è online.",
   "convEmpty.ready": "È online. Scrivi il primo messaggio o invia un trillo.",
   "convEmpty.offline": "Potrai riprendere a chattare quando torna online.",
+  "msg.linkCopied": "Link copiato: {target}",
   "msg.loadOlder": "Carica i messaggi precedenti",
   "msg.sessionStart": "Inizio della conversazione",
   "msg.youNudged": "Hai inviato un trillo!",

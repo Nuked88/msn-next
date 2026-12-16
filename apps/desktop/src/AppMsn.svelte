@@ -2,12 +2,16 @@
   import {
     BUILTIN_EMOTICONS,
     formatBytes,
-    messageParts as splitMessage,
     parseExtensions,
+    prepareMessageText,
     prependOlderMessages,
+    restoreSlots,
+    textParts,
     type Emoticon,
+    type PreparedMessage,
     type MessagePart as MessagePartOf,
   } from './lib/messages'
+  import { looksLikeMarkdown, markdownToPlain, parseMarkdown, type Block, type Inline } from './lib/markdown'
   import { version as packageVersion } from '../package.json'
   import { invoke, isTauri } from '@tauri-apps/api/core'
   import { getVersion } from '@tauri-apps/api/app'
@@ -57,6 +61,7 @@
     Palette,
     Paperclip,
     Pencil,
+    Keyboard,
     Plus,
     QrCode,
     Radio,
@@ -585,6 +590,7 @@
   let composing = false
   let toastTimer: ReturnType<typeof setTimeout>
   let messageList: HTMLDivElement
+  $: availableInlineEmoticons = [...customEmoticons, ...offeredEmoticons]
   // La lista resta incollata in fondo quando si restringe (tastiera Android,
   // composer che cresce) se l'utente era già sugli ultimi messaggi.
   let messagesPinned = true
@@ -1133,7 +1139,7 @@
   function notificationPreview(kind: string, body: string): string {
     if (kind === 'nudge') return $t('notif.nudge')
     if (kind === 'file') return $t('notif.file')
-    const text = body.trim()
+    const text = markdownToPlain(body.trim())
     return text.length > 140 ? `${text.slice(0, 140)}…` : text
   }
 
@@ -2019,7 +2025,7 @@
     if (last.deleted) return prefix + (last.mine ? $t('msg.deletedByYou') : $t('msg.deletedMessage'))
     if (last.kind === 'nudge') return $t('subtitle.nudge')
     if (last.kind === 'file') return `${prefix}📎 ${last.body}`
-    return prefix + last.body
+    return prefix + markdownToPlain(last.body)
   }
 
   /** Tinta stabile per gli avatar con iniziale: ogni nome ha il suo colore. */
@@ -2061,13 +2067,44 @@
     if (last) {
     if (last.kind === 'nudge') return $t('subtitle.nudge')
       if (last.kind === 'file') return `📎 ${last.body}`
-      return last.body
+      return markdownToPlain(last.body)
     }
     return contact.secure ? $t('subtitle.protected') : contact.online ? $t('subtitle.connecting') : $t('subtitle.offline')
   }
 
-  function messageParts(message: ChatMessage, availableEmoticons: ClientEmoticon[]): MessagePart[] {
-    return splitMessage(message.body, message.emoticons, availableEmoticons)
+  type RenderedMessage = {
+    slots: PreparedMessage<ClientEmoticon>['slots']
+    /** Testo semplice (con emoticon): niente markdown da mostrare. */
+    plain?: string
+    blocks?: Block[]
+  }
+  const renderedMessages = new WeakMap<ChatMessage, { emoticons: ClientEmoticon[]; result: RenderedMessage }>()
+
+  // Markdown + emoticon. Il risultato si tiene per messaggio finché le
+  // emoticon disponibili non cambiano.
+  function renderMessage(message: ChatMessage, availableEmoticons: ClientEmoticon[]): RenderedMessage {
+    const cached = renderedMessages.get(message)
+    if (cached && cached.emoticons.length === availableEmoticons.length && cached.emoticons.every((item, index) => item === availableEmoticons[index])) return cached.result
+    const prepared = prepareMessageText(message.body, message.emoticons || [], availableEmoticons)
+    const result: RenderedMessage = looksLikeMarkdown(prepared.text)
+      ? { slots: prepared.slots, blocks: parseMarkdown(prepared.text) }
+      : { slots: prepared.slots, plain: prepared.text }
+    renderedMessages.set(message, { emoticons: availableEmoticons, result })
+    return result
+  }
+
+  function messageParts(text: string, slots: RenderedMessage['slots']): MessagePart[] {
+    return textParts(text, slots)
+  }
+
+  // Un link nei messaggi non apre nulla nella finestra dell'app: si copia e il
+  // toast mostra dove porta davvero (il testo del link potrebbe mentire).
+  async function copyMessageLink(event: MouseEvent, href: string) {
+    event.preventDefault()
+    await navigator.clipboard.writeText(href).catch(() => {})
+    let target = href
+    try { target = new URL(href).host || href } catch { /* mailto & co. */ }
+    showToast($t('msg.linkCopied', { target }))
   }
 
   function draftText(node: Node): string {
@@ -2077,30 +2114,75 @@
     return Array.from(node.childNodes).map(draftText).join('')
   }
 
-  function insertAtDraftCaret(text: string) {
-    messageEditor.focus()
-    const selection = window.getSelection()
+  // Su mobile il pannello emoticon prende il posto della tastiera: finché è
+  // aperto il campo non ha il fuoco (altrimenti la tastiera si riapre a ogni
+  // tocco) e il cursore vive in `savedDraftRange` invece che nella selezione.
+  let savedDraftRange: Range | null = null
+  const emojiPanelMode = () => isMobile && emojiOpen
+
+  function draftCaret(): Range {
     const range = document.createRange()
-    if (selection?.anchorNode && messageEditor.contains(selection.anchorNode)) {
-      range.setStart(selection.anchorNode, selection.anchorOffset)
+    if (emojiPanelMode()) {
+      if (savedDraftRange && messageEditor.contains(savedDraftRange.startContainer)) return savedDraftRange.cloneRange()
     } else {
-      range.selectNodeContents(messageEditor)
-      range.collapse(false)
+      const selection = window.getSelection()
+      if (selection?.anchorNode && messageEditor.contains(selection.anchorNode)) {
+        range.setStart(selection.anchorNode, selection.anchorOffset)
+        return range
+      }
     }
+    range.selectNodeContents(messageEditor)
+    range.collapse(false)
+    return range
+  }
+
+  function setDraftCaret(range: Range) {
+    if (emojiPanelMode()) {
+      savedDraftRange = range.cloneRange()
+      return
+    }
+    const selection = window.getSelection()
+    selection?.removeAllRanges()
+    selection?.addRange(range)
+  }
+
+  function toggleEmojiPicker() {
+    if (!isMobile) {
+      emojiOpen = !emojiOpen
+      return
+    }
+    if (emojiOpen) {
+      // Di nuovo la tastiera, con il cursore dov'era.
+      const range = draftCaret()
+      emojiOpen = false
+      messageEditor.focus()
+      setDraftCaret(range)
+      return
+    }
+    const selection = window.getSelection()
+    savedDraftRange = selection?.anchorNode && messageEditor.contains(selection.anchorNode)
+      ? selection.getRangeAt(0).cloneRange()
+      : null
+    blurActiveField()
+    emojiOpen = true
+  }
+
+  function insertAtDraftCaret(text: string) {
+    if (!emojiPanelMode()) messageEditor.focus()
+    const range = draftCaret()
     range.collapse(true)
     const node = document.createTextNode(text)
     range.insertNode(node)
     range.setStart(node, text.length)
     range.collapse(true)
-    selection?.removeAllRanges()
-    selection?.addRange(range)
+    setDraftCaret(range)
   }
 
   function decorateDraftAtCaret() {
-    const selection = window.getSelection()
-    const node = selection?.anchorNode
+    const caret = draftCaret()
+    const node = caret.startContainer
     if (!(node instanceof Text) || !messageEditor.contains(node)) return
-    const offset = selection?.anchorOffset || 0
+    const offset = caret.startOffset
     const prefix = node.data.slice(0, offset)
     const match = [
       ...customEmoticons.map((item) => ({ trigger: item.trigger, item })),
@@ -2128,16 +2210,29 @@
     range.insertNode(token)
     range.setStartAfter(token)
     range.collapse(true)
-    selection?.removeAllRanges()
-    selection?.addRange(range)
+    setDraftCaret(range)
   }
 
-  function syncDraft() {
-    decorateDraftAtCaret()
+  // Su Android la tastiera (Gboard & co.) tiene una "composizione" sul testo
+  // vicino al cursore: toccare il DOM mentre si cancella, o togliere il nodo
+  // dove sta il cursore, le fa perdere il campo e la tastiera si chiude.
+  // Quindi: emoticon solo mentre si scrive (non cancellando né durante la
+  // composizione) e svuotamento del campo solo se resta qualcosa da togliere,
+  // rimettendo subito il cursore dentro.
+  function syncDraft(event?: Event) {
+    const inputType = event instanceof InputEvent ? event.inputType : ''
+    const deleting = inputType.startsWith('delete')
+    if (!deleting && !composing && !(event instanceof InputEvent && event.isComposing)) decorateDraftAtCaret()
     messageText = draftText(messageEditor).slice(0, 4000)
     if (!messageText.trim()) {
       messageText = ''
-      messageEditor.replaceChildren()
+      // Cancellando si lascia il DOM com'è (al massimo un <br> rimasto): il
+      // segnaposto segue la classe `is-empty`, non :empty.
+      if (!deleting && messageEditor.childNodes.length) {
+        const focused = document.activeElement === messageEditor
+        messageEditor.replaceChildren()
+        if (focused) window.getSelection()?.collapse(messageEditor, 0)
+      }
     }
   }
 
@@ -3389,15 +3484,14 @@
                         {#if message.attachmentId && transfer !== 'receiving' && transfer !== 'failed'}<ExternalLink size={14} />{/if}
                       </button>
                     {:else}
-                      <p>
-                        {#each messageParts(message, [...customEmoticons, ...offeredEmoticons]) as part}
-                          {#if part.custom}
-                            <img class="custom-inline-emoticon" src={part.custom.dataUrl} alt={part.custom.name} title={`${part.custom.name} (${part.custom.trigger})`} />
-                          {:else if part.emoticon}
-                            <span class="inline-emoticon" title={`${part.emoticon.label} (${part.emoticon.shortcut})`}>{part.emoticon.glyph}</span>
-                          {:else}{part.text}{/if}
-                        {/each}
-                      </p>
+                      {@const rendered = renderMessage(message, availableInlineEmoticons)}
+                      {#if rendered.plain !== undefined}
+                        <p>{@render textRun(rendered.plain, rendered.slots)}</p>
+                      {:else if rendered.blocks?.length === 1 && rendered.blocks[0].type === 'p'}
+                        <p>{@render inlineNodes(rendered.blocks[0].children, rendered.slots)}</p>
+                      {:else}
+                        <div class="message-md">{@render markdownBlocks(rendered.blocks || [], rendered.slots)}</div>
+                      {/if}
                     {/if}
                     <span class="message-meta">
                       {#if message.relayed}<span class="relayed-badge" title={$t('msg.relayedHint')}><Share2 size={11} /></span>{/if}
@@ -3536,7 +3630,8 @@
 
       <footer class="composer-wrap">
         {#if emojiOpen}
-          <div class="emoji-picker">
+          <!-- svelte-ignore a11y_no_static_element_interactions -- blocca solo il furto del fuoco al campo -->
+          <div class="emoji-picker" class:emoji-panel={isMobile} onmousedown={(event) => { if ((event.target as HTMLElement).closest('.emoji-grid')) event.preventDefault() }}>
             <header>
               <span><strong>{$t('emoji.title')}</strong><small>{$t('emoji.subtitle')}</small></span>
               <span class="emoji-header-actions">
@@ -3586,11 +3681,12 @@
         {/if}
         <form class="composer" onsubmit={(event) => { event.preventDefault(); void sendMessage() }}>
           <div class="composer-field" class:disabled={!canSend}>
-            <button type="button" class="composer-tool" class:active={emojiOpen} disabled={!canSend} aria-label={$t('toolbar.emoticon')} title={$t('toolbar.emoticon')} onclick={() => emojiOpen = !emojiOpen}><Smile size={20} /></button>
+            <button type="button" class="composer-tool" class:active={emojiOpen} disabled={!canSend} aria-label={$t('toolbar.emoticon')} title={$t('toolbar.emoticon')} onclick={toggleEmojiPicker}>{#if isMobile && emojiOpen}<Keyboard size={20} />{:else}<Smile size={20} />{/if}</button>
             <div
               bind:this={messageEditor}
               class="message-editor"
               class:disabled={!canSend}
+              class:is-empty={!messageText}
               contenteditable={canSend}
               enterkeyhint="send"
               role="textbox"
@@ -3602,8 +3698,9 @@
               oninput={syncDraft}
               onpaste={pasteDraft}
               ondrop={(event) => event.preventDefault()}
+              onfocus={() => { if (isMobile && emojiOpen) emojiOpen = false }}
               oncompositionstart={() => composing = true}
-              oncompositionend={() => composing = false}
+              oncompositionend={() => { composing = false; syncDraft() }}
               onkeydown={(event) => {
                 if (event.key === 'Enter' && !composing && !event.isComposing) {
                   event.preventDefault()
@@ -4195,3 +4292,39 @@
 {#if toastText}
   <div class="toast" role="status"><MessageCircleMore size={16} />{toastText}</div>
 {/if}
+
+{#snippet textRun(text: string, slots: RenderedMessage['slots'])}
+  {#each messageParts(text, slots) as part}
+    {#if part.custom}
+      <img class="custom-inline-emoticon" src={part.custom.dataUrl} alt={part.custom.name} title={`${part.custom.name} (${part.custom.trigger})`} />
+    {:else if part.emoticon}
+      <span class="inline-emoticon" title={`${part.emoticon.label} (${part.emoticon.shortcut})`}>{part.emoticon.glyph}</span>
+    {:else}{part.text}{/if}
+  {/each}
+{/snippet}
+
+{#snippet inlineNodes(nodes: Inline[], slots: RenderedMessage['slots'])}
+  {#each nodes as node}
+    {#if node.type === 'text'}{@render textRun(node.text, slots)}
+    {:else if node.type === 'br'}<br />
+    {:else if node.type === 'code'}<code class="md-code">{restoreSlots(node.text, slots)}</code>
+    {:else if node.type === 'strong'}<strong>{@render inlineNodes(node.children, slots)}</strong>
+    {:else if node.type === 'em'}<em>{@render inlineNodes(node.children, slots)}</em>
+    {:else if node.type === 'del'}<del>{@render inlineNodes(node.children, slots)}</del>
+    {:else if node.type === 'link'}{@const href = restoreSlots(node.href, slots)}<a class="md-link" {href} title={href} onclick={(event) => copyMessageLink(event, href)}>{@render inlineNodes(node.children, slots)}</a>
+    {/if}
+  {/each}
+{/snippet}
+
+{#snippet markdownBlocks(blocks: Block[], slots: RenderedMessage['slots'])}
+  {#each blocks as block}
+    {#if block.type === 'p'}<p>{@render inlineNodes(block.children, slots)}</p>
+    {:else if block.type === 'h'}<p class="md-heading md-h{block.level}">{@render inlineNodes(block.children, slots)}</p>
+    {:else if block.type === 'code'}<pre class="md-pre"><code>{restoreSlots(block.text, slots)}</code></pre>
+    {:else if block.type === 'quote'}<blockquote>{@render markdownBlocks(block.children, slots)}</blockquote>
+    {:else if block.type === 'ul'}<ul>{#each block.items as item}<li>{@render inlineNodes(item, slots)}</li>{/each}</ul>
+    {:else if block.type === 'ol'}<ol start={block.start}>{#each block.items as item}<li>{@render inlineNodes(item, slots)}</li>{/each}</ol>
+    {:else if block.type === 'hr'}<hr />
+    {/if}
+  {/each}
+{/snippet}
