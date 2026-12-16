@@ -124,6 +124,9 @@ jobs:
           targets: ${{ matrix.rust-targets }}
 
       - name: Cache Rust dependencies and build
+        # Sul Mac self-hosted target/ resta sul disco: la cache GitHub
+        # servirebbe solo a caricare GB dalla connessione di casa.
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           # Come in ci.yml: salva solo da main, così la cache resta riusabile.
