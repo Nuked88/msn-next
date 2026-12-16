@@ -1445,3 +1445,66 @@
   line-height: 1.5;
   vertical-align: middle;
 }
+
+/* Lista chat ridimensionabile e nascondibile (solo desktop, > 720px). */
+.list-resizer,
+.list-toggle { display: none; }
+
+@media (min-width: 721px) {
+  .workspace {
+    grid-template-columns: var(--nav-w) var(--list-w, 320px) minmax(0, 1fr);
+    transition: grid-template-columns 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .list-resizing .workspace { transition: none; }
+  .list-collapsed .workspace { grid-template-columns: var(--nav-w) 0px minmax(0, 1fr); }
+  .list-collapsed .contacts-pane { visibility: hidden; border-right: 0; }
+
+  .list-resizer {
+    position: absolute;
+    z-index: 6;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 7px;
+    display: block;
+    cursor: col-resize;
+    touch-action: none;
+  }
+  .list-resizer::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 2px;
+    background: transparent;
+    transition: background 120ms ease;
+  }
+  .list-resizer:hover::after,
+  .list-resizer:focus-visible::after,
+  .list-resizing .list-resizer::after { background: var(--blue); }
+  .list-resizer:focus-visible { outline: none; }
+  .list-resizing,
+  .list-resizing * { cursor: col-resize !important; user-select: none; }
+
+  .list-toggle {
+    width: var(--control-h, 32px);
+    height: var(--control-h, 32px);
+    flex: 0 0 auto;
+    display: grid;
+    place-items: center;
+    margin-right: -4px;
+    border: 0;
+    border-radius: 10px;
+    color: var(--muted);
+    background: transparent;
+    cursor: pointer;
+  }
+  .list-toggle:hover { color: var(--text-strong); background: var(--surface-sunken); }
+}
+@media (min-width: 721px) {
+  /* L'avviso richiesta sta sopra la lista: ne segue la larghezza, e con la
+     lista nascosta resta il badge su Contatti. */
+  .contact-requests { width: calc(var(--list-w, 320px) - 24px); }
+  .list-collapsed .contact-requests { display: none; }
+}

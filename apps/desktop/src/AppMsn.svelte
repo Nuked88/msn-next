@@ -49,6 +49,8 @@
     SquarePen,
     CheckCheck,
     MessageCircleMore,
+    PanelLeftClose,
+    PanelLeftOpen,
     Minus,
     Monitor,
     Moon,
@@ -518,6 +520,29 @@
   // Navigazione mobile "lista prima": la lista chat è la schermata principale,
   // una conversazione si apre a tutto schermo e il tasto indietro torna alla lista.
   let mobileChatOpen = false
+  // Colonna lista chat (solo desktop): larghezza trascinabile e nascondibile,
+  // entrambe ricordate in localStorage.
+  const LIST_WIDTH_KEY = 'msnnext-list-width-v1'
+  const LIST_COLLAPSED_KEY = 'msnnext-list-collapsed-v1'
+  const LIST_DEFAULT_W = 320
+  const LIST_MIN_W = 240
+  const LIST_MAX_W = 560
+  const clampListWidth = (value: number) => Math.round(Math.min(LIST_MAX_W, Math.max(LIST_MIN_W, value)))
+  let listWidth = (() => {
+    try {
+      const saved = Number(localStorage.getItem(LIST_WIDTH_KEY))
+      return saved ? clampListWidth(saved) : LIST_DEFAULT_W
+    } catch { return LIST_DEFAULT_W }
+  })()
+  let listCollapsed = (() => {
+    try { return !isMobile && localStorage.getItem(LIST_COLLAPSED_KEY) === '1' } catch { return false }
+  })()
+  let listResizing = false
+  // Sul root: anche l'avviso richieste (fuori da <main>) segue la lista.
+  $: if (typeof document !== 'undefined') {
+    document.documentElement.style.setProperty('--list-w', `${listWidth}px`)
+    document.documentElement.classList.toggle('list-collapsed', listCollapsed)
+  }
   let editingContactName = false
   let profileMuteMenu = false
   // Sezioni principali: barra laterale su desktop, barra in basso su mobile.
@@ -665,6 +690,9 @@
       if ((event.metaKey || event.ctrlKey) && event.key === ',') {
         event.preventDefault()
         openSettings()
+      } else if (!isMobile && (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'b') {
+        event.preventDefault()
+        setListCollapsed(!listCollapsed)
       }
     }
     window.addEventListener('contextmenu', blockNativeMenu)
@@ -824,7 +852,61 @@
       return
     }
     profileOpen = false
+    // Cliccare Chat/Contatti con la lista nascosta la riapre.
+    if (listCollapsed) setListCollapsed(false)
     view = next
+  }
+
+  function setListCollapsed(collapsed: boolean) {
+    listCollapsed = collapsed
+    try { localStorage.setItem(LIST_COLLAPSED_KEY, collapsed ? '1' : '0') } catch { /* storage non disponibile */ }
+  }
+
+  function saveListWidth() {
+    try { localStorage.setItem(LIST_WIDTH_KEY, String(listWidth)) } catch { /* storage non disponibile */ }
+  }
+
+  // Trascinando il bordo destro della lista: sotto una certa larghezza la lista
+  // si nasconde, come in molte app di chat; rilasciata torna alla larghezza di prima.
+  function startListResize(event: PointerEvent) {
+    if (event.button !== 0) return
+    event.preventDefault()
+    const handle = event.currentTarget as HTMLElement
+    handle.setPointerCapture(event.pointerId)
+    const startX = event.clientX
+    const startWidth = listWidth
+    let collapse = false
+    listResizing = true
+    const move = (moveEvent: PointerEvent) => {
+      const raw = startWidth + moveEvent.clientX - startX
+      collapse = raw < LIST_MIN_W - 80
+      listWidth = clampListWidth(raw)
+    }
+    const end = () => {
+      handle.removeEventListener('pointermove', move)
+      handle.removeEventListener('pointerup', end)
+      handle.removeEventListener('pointercancel', end)
+      listResizing = false
+      if (collapse) {
+        listWidth = startWidth
+        setListCollapsed(true)
+      }
+      saveListWidth()
+    }
+    handle.addEventListener('pointermove', move)
+    handle.addEventListener('pointerup', end)
+    handle.addEventListener('pointercancel', end)
+  }
+
+  function resizeListWithKeys(event: KeyboardEvent) {
+    const step = event.shiftKey ? 40 : 16
+    if (event.key === 'ArrowLeft') listWidth = clampListWidth(listWidth - step)
+    else if (event.key === 'ArrowRight') listWidth = clampListWidth(listWidth + step)
+    else if (event.key === 'Home') listWidth = LIST_MIN_W
+    else if (event.key === 'End') listWidth = LIST_MAX_W
+    else return
+    event.preventDefault()
+    saveListWidth()
   }
 
   function openMenuAt(event: MouseEvent, contact?: Contact, group?: GroupChat) {
@@ -2935,7 +3017,7 @@
   }
 </script>
 
-<main class:details-open={detailsOpen} class:roster-open={rosterOpen} class:mobile-chat-open={mobileChatOpen} class="app-frame">
+<main class:details-open={detailsOpen} class:roster-open={rosterOpen} class:mobile-chat-open={mobileChatOpen} class:list-resizing={listResizing} class="app-frame">
   <!-- svelte-ignore a11y_no_static_element_interactions -- native window drag has keyboard-accessible controls beside it -->
   <header class="app-titlebar" onmousedown={dragWindow} ondblclick={maximizeWindow}>
     <div class="wordmark" aria-label="msnnext">
@@ -2984,7 +3066,7 @@
       </button>
     </nav>
 
-    <aside class="contacts-pane">
+    <aside class="contacts-pane" aria-hidden={listCollapsed || undefined}>
       <header class="pane-header">
         <button class="pane-me avatar-shell me" style={hue(peerId)} aria-haspopup="menu" aria-expanded={statusMenuOpen} title={$t('status.change')} onclick={() => statusMenuOpen = !statusMenuOpen}>
           {#if avatarDataUrl}<img src={avatarDataUrl} alt="" />{:else}<span>{displayName.slice(0, 1).toUpperCase()}</span>{/if}
@@ -3142,6 +3224,23 @@
       {/if}
 
       {#if view === 'chats'}<button class="new-chat-fab" aria-label={$t('roster.newChat')} title={$t('roster.newChat')} onclick={() => newChatMenuOpen = !newChatMenuOpen}><SquarePen size={20} /></button>{/if}
+      {#if !isMobile}
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -- a focusable separator is the ARIA pattern for a resizable splitter -->
+        <div
+          class="list-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={$t('conv.resizeList')}
+          aria-valuemin={LIST_MIN_W}
+          aria-valuemax={LIST_MAX_W}
+          aria-valuenow={listWidth}
+          title={$t('conv.resizeListHint')}
+          tabindex="0"
+          onpointerdown={startListResize}
+          ondblclick={() => { listWidth = LIST_DEFAULT_W; saveListWidth() }}
+          onkeydown={resizeListWithKeys}
+        ></div>
+      {/if}
     </aside>
 
     <button class="roster-scrim" aria-label={$t('conv.closeList')} onclick={() => rosterOpen = false}></button>
@@ -3152,6 +3251,11 @@
           <button class="mobile-roster-button" aria-label={$t('conv.openList')} onclick={closeMobileChat}>
             <ArrowLeft size={20} />
           </button>
+          {#if !isMobile}
+            <button class="list-toggle" aria-label={listCollapsed ? $t('conv.showList') : $t('conv.hideList')} aria-pressed={!listCollapsed} title={`${listCollapsed ? $t('conv.showList') : $t('conv.hideList')} (${navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl+'}B)`} onclick={() => setListCollapsed(!listCollapsed)}>
+              {#if listCollapsed}<PanelLeftOpen size={19} />{:else}<PanelLeftClose size={19} />{/if}
+            </button>
+          {/if}
           <button class="conversation-person-open" disabled={!activeContact && !activeGroup} title={$t('conv.details')} onclick={openConversationDetails}>
           <div class="avatar-shell large" class:group-avatar={!!activeGroup} style={hue(activeGroup?.id || activeContact?.peerId)}>
             {#if activeGroup}<UsersRound size={20} />{:else if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase() || '?'}</span>{/if}
