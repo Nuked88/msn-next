@@ -8,6 +8,14 @@ chat would not use, and the bot sees only the conversations people open with it.
 
 ## Running a bot
 
+Every release ships the `msnnext` command-line program next to the app:
+`msnnext-cli_<version>_linux-x64.tar.gz`, `_linux-arm64.tar.gz`,
+`_macos-universal.tar.gz` and `_windows-x64.exe` on the
+[releases page](https://github.com/Nuked88/msn-next/releases). It needs no
+graphical session, so a bot can run on a server or a Raspberry Pi. On macOS the
+binary is unsigned: run `xattr -d com.apple.quarantine msnnext` once. To build
+it yourself: `cargo build --release -p msnnext` (binary in `target/release/`).
+
 ```sh
 msnnext bot --data ./meteo-bot --name "Meteo" [--accept-contacts] [--relay <multiaddr>] [--connect <multiaddr>]
 ```
