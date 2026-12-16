@@ -620,9 +620,14 @@
   let messagesObserver: ResizeObserver | undefined
   let observedMessageList: HTMLDivElement | undefined
 
+  let lastMessagesScrollTop = 0
   function trackMessagesScroll() {
     if (!messageList) return
-    messagesPinned = messageList.scrollHeight - messageList.scrollTop - messageList.clientHeight < 48
+    const top = messageList.scrollTop
+    const distance = messageList.scrollHeight - top - messageList.clientHeight
+    // Appena l'utente sale anche di poco, smette di seguire i nuovi messaggi.
+    messagesPinned = top < lastMessagesScrollTop - 1 ? distance < 2 : distance < 48
+    lastMessagesScrollTop = top
   }
 
   function observeMessageList(list: HTMLDivElement | undefined) {
@@ -1426,7 +1431,7 @@
         [event.peerId]: event.messages.map(toChatMessage),
       }
       olderAvailable = { ...olderAvailable, [event.peerId]: event.messages.length >= HISTORY_PAGE }
-      scrollMessages()
+      scrollMessages(false, event.peerId)
       return
     }
     if (event.type === 'olderMessagesLoaded') {
@@ -1672,7 +1677,7 @@
         selectGroup(event.groupId)
         showToast($t('toast.groupCreated'))
       }
-      scrollMessages()
+      scrollMessages(false, groupConversationKey(event.groupId))
       return
     }
     if (event.type === 'groupMessage') {
@@ -1695,7 +1700,7 @@
         const preview = notificationPreview(event.message.kind, event.message.body)
         notifyTaskbar(groupConversationKey(event.message.groupId), groupName, author ? `${author}: ${preview}` : preview)
       }
-      scrollMessages()
+      scrollMessages(next.mine, groupConversationKey(event.message.groupId))
       return
     }
     if (event.type === 'groupAttachmentReceived') {
@@ -1839,7 +1844,7 @@
     } else if (message.direction === 'in' && message.kind !== 'nudge' && effectsSounds && !isConversationMuted(conversationKey)) {
       sounds.messageIn()
     }
-    scrollMessages()
+    scrollMessages(next.mine, message.peerId)
   }
 
   // Il messaggio di un file ricevuto: per id allegato, così due file con lo
@@ -1900,7 +1905,7 @@
     contacts = contacts.map((contact) =>
       contact.peerId === id ? { ...contact, unread: 0 } : contact
     )
-    scrollMessages()
+    scrollMessages(true)
     void focusComposer()
   }
 
@@ -1912,7 +1917,7 @@
     detailsOpen = false
     rosterOpen = false
     chatGroups = chatGroups.map((group) => group.id === id ? { ...group, unread: 0 } : group)
-    scrollMessages()
+    scrollMessages(true)
     void focusComposer()
   }
 
@@ -2320,11 +2325,18 @@
     }
   }
 
-  function scrollMessages() {
+  // In fondo alla conversazione aperta: sempre se `force` (chat appena
+  // aperta, messaggio mio), altrimenti solo se l'utente era già sugli ultimi
+  // messaggi. Prima scattava a ogni messaggio o caricamento, anche di altre
+  // chat, e riportava giù chi stava scorrendo verso l'alto.
+  function scrollMessages(force = false, key?: string) {
+    if (key !== undefined && key !== conversationKey) return
+    if (!force && !messagesPinned) return
     messagesPinned = true
-    void tick().then(() =>
-      messageList?.scrollTo({ top: messageList.scrollHeight, behavior: 'smooth' })
-    )
+    void tick().then(() => {
+      if (!messageList || (!force && !messagesPinned)) return
+      messageList.scrollTo({ top: messageList.scrollHeight, behavior: force ? 'auto' : 'smooth' })
+    })
   }
 
   async function startNode(saveProfile = true) {
