@@ -240,6 +240,10 @@
   border: 1px solid var(--line-soft);
   border-radius: 18px;
   background: var(--bubble-theirs);
+  /* Stessa misura del testo: la riga della bolla non ha un "puntello" più
+     alto del testo (con Segoe UI lo spingeva in alto rispetto all'orario). */
+  font-size: 0.75rem;
+  line-height: 1.45;
   box-shadow: 0 1px 1.5px color-mix(in srgb, var(--text-strong) 7%, transparent);
 }
 
@@ -267,7 +271,7 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  margin: 7px -2px -3px 10px;
+  margin: 5px -2px -3px 10px;
   color: var(--faint);
   font-size: 0.5rem;
   line-height: 1;
