@@ -22,6 +22,7 @@ A P2P desktop messenger inspired by MSN Messenger. Its goal is to keep text, nud
 - contacts, history, and identity persist across restarts;
 - multi-device linking through a one-time QR/code, with a distinct Peer ID for every installation;
 - typed bridge between GUI and core through Tauri commands and events.
+- bots: `msnnext bot` runs a contact driven by any program through JSON lines on stdin/stdout, end-to-end encrypted like any chat and shown with a BOT badge (see [docs/bots.md](docs/bots.md)).
 
 ### Networking and security
 

@@ -185,6 +185,7 @@
     | { type: 'contactRequest'; peerId: string; name: string; fingerprint: string; viaInvite: boolean }
     | { type: 'messageDeleted'; peerId: string; eventId: string }
     | { type: 'contactStatus'; peerId: string; status: string }
+    | { type: 'contactKind'; peerId: string; bot: boolean }
     | { type: 'conversationLoaded'; peerId: string; messages: ClientMessage[] }
     | { type: 'message'; message: ClientMessage }
     | { type: 'emoticonCatalog'; emoticons: ClientEmoticon[] }
@@ -531,6 +532,25 @@
   const deleteEveryoneWindowMs = 15 * 60 * 1000
   let messageMenu: { message: ChatMessage; x: number; y: number } | null = null
   let contactStatuses: Record<string, string> = {}
+  /** Contatti che si sono presentati come bot: ricordati anche da offline. */
+  const botContactsKey = 'msnnext-bot-contacts-v1'
+  let contactBots: Record<string, boolean> = (() => {
+    if (typeof localStorage === 'undefined') return {}
+    try {
+      const saved = JSON.parse(localStorage.getItem(botContactsKey) || '[]')
+      return Array.isArray(saved) ? Object.fromEntries(saved.filter((id) => typeof id === 'string').map((id) => [id, true])) : {}
+    } catch {
+      return {}
+    }
+  })()
+  function setContactBot(peerId: string, bot: boolean) {
+    if (!!contactBots[peerId] === bot) return
+    const next = { ...contactBots }
+    if (bot) next[peerId] = true
+    else delete next[peerId]
+    contactBots = next
+    if (typeof localStorage !== 'undefined') localStorage.setItem(botContactsKey, JSON.stringify(Object.keys(next)))
+  }
   /** Avatar dei contatti, già ricodificati dal nodo locale. */
   let contactAvatars: Record<string, string> = {}
   let presenceStatus = 'online'
@@ -1080,6 +1100,8 @@
     linkedDevices = []
     contactRequests = []
     contactStatuses = {}
+    contactBots = {}
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(botContactsKey)
     contactAvatars = {}
     customEmoticons = []
     offeredEmoticons = []
@@ -1244,6 +1266,10 @@
       if (event.dataUrl) next[event.peerId] = event.dataUrl
       else delete next[event.peerId]
       contactAvatars = next
+      return
+    }
+    if (event.type === 'contactKind') {
+      setContactBot(event.peerId, event.bot)
       return
     }
     if (event.type === 'contactStatus') {
@@ -3023,7 +3049,7 @@
                 <i class:online={contact.online} data-status={contact.online ? (contactStatuses[contact.peerId] || 'online') : 'offline'}></i>
               </span>
               <span class="contact-copy">
-                <span class="row-top"><strong>{contact.name}</strong><time>{shortTime(item.lastMs)}</time></span>
+                <span class="row-top"><strong>{contact.name}{#if contactBots[contact.peerId]}<span class="bot-badge" title={$t('contact.botHint')}>{$t('contact.bot')}</span>{/if}</strong><time>{shortTime(item.lastMs)}</time></span>
                 <span class="row-bottom"><small>{item.preview}</small><span class="roster-indicators">{#if item.muted}<BellOff class="muted-conversation" size={13} />{/if}{#if item.unread}<b class="unread">{item.unread}</b>{/if}</span></span>
               </span>
             </button>
@@ -3101,7 +3127,7 @@
                   {#if contactAvatars[contact.peerId]}<img src={contactAvatars[contact.peerId]} alt="" />{:else}<span>{contact.name.slice(0, 1).toUpperCase()}</span>{/if}
                   <i class:online={contact.online} data-status={contact.online ? (contactStatuses[contact.peerId] || 'online') : 'offline'}></i>
                 </span>
-                <span class="contact-copy"><strong>{contact.name}</strong><small class="presence" data-status={contact.online ? (contactStatuses[contact.peerId] || 'online') : 'offline'}>{contact.online ? $t(`status.${contactStatuses[contact.peerId] || 'online'}`) : $t('profile.offline')}</small></span>
+                <span class="contact-copy"><strong>{contact.name}{#if contactBots[contact.peerId]}<span class="bot-badge" title={$t('contact.botHint')}>{$t('contact.bot')}</span>{/if}</strong><small class="presence" data-status={contact.online ? (contactStatuses[contact.peerId] || 'online') : 'offline'}>{contact.online ? $t(`status.${contactStatuses[contact.peerId] || 'online'}`) : $t('profile.offline')}</small></span>
               </button>
               <button class="row-more" aria-label={$t('conv.more')} title={$t('conv.more')} onclick={(event) => openMenuAt(event, contact)}><Ellipsis size={18} /></button>
             </div>
@@ -3180,7 +3206,7 @@
               <div class="avatar-shell hero-avatar" class:group-avatar={!!activeGroup} style={hue(activeGroup?.id || activeContact?.peerId)}>
                 {#if activeGroup}<UsersRound size={30} />{:else}{#if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase()}</span>{/if}<i class:online={activeContact?.online}></i>{/if}
               </div>
-              <h2>{activeGroup?.name || activeContact?.name}</h2>
+              <h2>{activeGroup?.name || activeContact?.name}{#if activeContact && contactBots[activeContact.peerId]}<span class="bot-badge" title={$t('contact.botHint')}>{$t('contact.bot')}</span>{/if}</h2>
               <p>{activeGroup ? (ready ? $t('convEmpty.groupReady') : $t('convEmpty.groupWait')) : ready ? $t('convEmpty.ready') : $t('convEmpty.offline')}</p>
             </div>
           {:else}
@@ -3259,6 +3285,7 @@
               {:else}
                 <strong class="detail-name">
                   {activeGroup?.name || activeContact?.name}
+                  {#if activeContact && contactBots[activeContact.peerId]}<span class="bot-badge" title={$t('contact.botHint')}>{$t('contact.bot')}</span>{/if}
                   {#if activeContact}<button class="detail-name-pencil" aria-label={$t('details.rename')} title={$t('details.rename')} onclick={() => { contactName = activeContact?.name || ''; editingContactName = true }}><Pencil size={14} /></button>{/if}
                 </strong>
               {/if}

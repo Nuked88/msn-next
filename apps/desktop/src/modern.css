@@ -1429,3 +1429,19 @@
     animation: sheet-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 }
+
+/* Badge dei contatti bot (dichiarato dal contatto nella presence). */
+.bot-badge {
+  display: inline-block;
+  margin-left: 0.35em;
+  padding: 0 0.35em;
+  border-radius: 4px;
+  background: var(--blue-soft);
+  color: var(--blue-strong);
+  border: 1px solid currentColor;
+  font-size: 0.6em;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.5;
+  vertical-align: middle;
+}

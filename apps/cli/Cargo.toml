@@ -21,6 +21,7 @@ msnnext-protocol = { path = "../../crates/protocol" }
 notify-rust = "4"
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
+serde_json = "1"
 spake2 = "0.4"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread"] }
 qrcode = { version = "0.14.1", default-features = false }

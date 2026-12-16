@@ -121,6 +121,10 @@ pub struct PresenceUpdate {
     /// cache quella versione non la richiede. `default` per i client vecchi.
     #[serde(default)]
     pub avatar: Option<[u8; 32]>,
+    /// Il dispositivo è guidato da un programma (`msnnext bot`), non da una
+    /// persona. Dichiarato dal mittente: serve solo a mostrare il badge.
+    #[serde(default)]
+    pub bot: bool,
 }
 
 /// Prova di appartenenza a un account, presentata ai contatti: la chiave

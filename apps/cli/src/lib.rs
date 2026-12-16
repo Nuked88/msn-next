@@ -1,4 +1,5 @@
 mod attachments;
+mod bot;
 mod connectivity;
 mod contacts;
 mod crypto;
@@ -545,6 +546,11 @@ pub enum ClientEvent {
         peer_id: String,
         status: String,
     },
+    /// Il contatto si è presentato come bot (o non più): solo per il badge.
+    ContactKind {
+        peer_id: String,
+        bot: bool,
+    },
     ConversationLoaded {
         peer_id: String,
         messages: Vec<ClientMessage>,
@@ -971,6 +977,16 @@ impl log::Log for CliLogger {
 #[tokio::main]
 pub async fn run_cli() -> Result<(), Box<dyn Error>> {
     // La GUI raccoglie i log con tauri-plugin-log; da terminale li stampiamo.
+    let mut raw_args = std::env::args().skip(1).peekable();
+    if raw_args.peek().map(String::as_str) == Some("bot") {
+        // Chi guida il bot può tenere stdin aperto anche dopo lo spegnimento
+        // del nodo: uscendo subito il runtime non aspetta quella lettura.
+        let result = bot::run_bot(raw_args.skip(1)).await;
+        if let Err(error) = &result {
+            eprintln!("{error}");
+        }
+        std::process::exit(i32::from(result.is_err()));
+    }
     if log::set_logger(&CliLogger).is_ok() {
         log::set_max_level(log::LevelFilter::Info);
     }
@@ -1078,7 +1094,9 @@ async fn run_node(
     }
 
     log::info!("peer: {local_peer_id}");
-    log::info!("comandi: text <messaggio> | emote <trigger> <file> | file <percorso> | contact qr | contact export/import <file> | nudge | history | quit");
+    if args.read_stdin {
+        log::info!("comandi: text <messaggio> | emote <trigger> <file> | file <percorso> | contact qr | contact export/import <file> | nudge | history | quit");
+    }
     let display_name = reconcile_profile_name(&history, &args.name);
     let _ = events.send(ClientEvent::Started {
         peer_id: local_peer_id.to_string(),
@@ -1153,7 +1171,10 @@ async fn run_node(
     // Estensioni (minuscole, senza punto) accettate automaticamente. Vuoto = off.
     let auto_accept_extensions = HashSet::<String>::new();
     // Stato di presenza comunicato ai contatti: "online" | "busy" | "away".
-    let presence_status = String::from("online");
+    let presence_status = OwnPresence {
+        status: String::from("online"),
+        bot: args.bot,
+    };
     // (peer, chiave, rinnovo di una sessione attiva)
     let pending_inbound_handshakes =
         HashMap::<request_response::InboundRequestId, (PeerId, SessionKey, bool)>::new();
@@ -1624,7 +1645,7 @@ struct Node {
     #[cfg(test)]
     held_responses: Vec<request_response::ResponseChannel<ProtocolResponse>>,
     auto_accept_extensions: HashSet<String>,
-    presence_status: String,
+    presence_status: OwnPresence,
     pending_inbound_handshakes:
         HashMap<request_response::InboundRequestId, (PeerId, SessionKey, bool)>,
     sessions: HashMap<PeerId, RatchetSession>,
@@ -2559,7 +2580,7 @@ impl Node {
                     .collect();
             }
             Some(ClientCommand::SetPresenceStatus { status }) => {
-                *presence_status = match status.as_str() {
+                presence_status.status = match status.as_str() {
                     "busy" | "away" => status,
                     _ => "online".to_string(),
                 };
@@ -8227,9 +8248,39 @@ fn exchange_avatars(
     }
 }
 
-fn presence_update(
+/// Stato di presenza di questo nodo: quello scelto dall'utente e se è un bot.
+struct OwnPresence {
+    status: String,
+    bot: bool,
+}
+
+/// Ciò che serve a `presence_update`: lo stato del nodo, o una stringa nei test.
+trait PresenceState {
+    fn status(&self) -> &str;
+    fn bot(&self) -> bool;
+}
+
+impl PresenceState for OwnPresence {
+    fn status(&self) -> &str {
+        &self.status
+    }
+    fn bot(&self) -> bool {
+        self.bot
+    }
+}
+
+impl PresenceState for str {
+    fn status(&self) -> &str {
+        self
+    }
+    fn bot(&self) -> bool {
+        false
+    }
+}
+
+fn presence_update<S: PresenceState + ?Sized>(
     display_name: &str,
-    status: &str,
+    status: &S,
     online: bool,
     account: &Option<AccountProof>,
     avatar: &Option<[u8; 32]>,
@@ -8237,9 +8288,10 @@ fn presence_update(
     PresenceUpdate {
         display_name: display_name.to_owned(),
         online,
-        status: status.to_owned(),
+        status: status.status().to_owned(),
         account: account.clone(),
         avatar: *avatar,
+        bot: status.bot(),
     }
 }
 
@@ -8249,6 +8301,10 @@ fn emit_contact_status(
     event: &ChatEvent,
 ) {
     if let ChatEvent::Presence(presence) = event {
+        let _ = events.send(ClientEvent::ContactKind {
+            peer_id: peer.to_string(),
+            bot: presence.bot,
+        });
         if !presence.status.is_empty() {
             let _ = events.send(ClientEvent::ContactStatus {
                 peer_id: peer.to_string(),
@@ -11235,6 +11291,8 @@ pub struct ClientConfig {
     /// Ogni quanto si rinnovano le sessioni cifrate (configurabile nei test).
     session_rekey_interval: Duration,
     name: String,
+    /// Annuncia ai contatti che il nodo è un bot (`msnnext bot`).
+    bot: bool,
 }
 
 impl ClientConfig {
@@ -11315,6 +11373,7 @@ impl ClientConfig {
             read_stdin: false,
             session_rekey_interval: SESSION_REKEY_INTERVAL,
             name,
+            bot: false,
         })
     }
 
@@ -11391,6 +11450,7 @@ impl ClientConfig {
             read_stdin: true,
             session_rekey_interval: SESSION_REKEY_INTERVAL,
             name,
+            bot: false,
         })
     }
 }
@@ -12490,6 +12550,49 @@ mod tests {
             }
         }
         panic!("invito mai trovato nella DHT");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(windows, ignore = "il teardown libp2p può bloccare l'harness Windows")]
+    async fn bot_nodes_announce_themselves_and_chat_like_contacts() {
+        let root = test_root("bot");
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let mut user = TestNode::start(loopback_config("Alice", &root.join("alice"), None)).await;
+                let mut bot_config = loopback_config("Meteo", &root.join("bot"), None);
+                bot_config.bot = true;
+                let mut bot = TestNode::start(bot_config).await;
+                connect_pair(&mut bot, &mut user).await;
+                // La prima presence può arrivare durante l'handshake: la
+                // rimandiamo cambiando stato.
+                bot.send(ClientCommand::SetPresenceStatus { status: "busy".into() });
+                user.send(ClientCommand::SetPresenceStatus { status: "away".into() });
+                let bot_peer = bot.peer.to_string();
+                user.until(|event| {
+                    matches!(event, ClientEvent::ContactKind { peer_id, bot: true } if *peer_id == bot_peer)
+                })
+                .await;
+                let user_peer = user.peer.to_string();
+                bot.until(|event| {
+                    matches!(event, ClientEvent::ContactKind { peer_id, bot: false } if *peer_id == user_peer)
+                })
+                .await;
+                user.send(ClientCommand::SendText {
+                    peer: bot.peer,
+                    text: "meteo".into(),
+                });
+                bot.until_text("meteo").await;
+                bot.send(ClientCommand::SendText {
+                    peer: user.peer,
+                    text: "sole".into(),
+                });
+                user.until_text("sole").await;
+                bot.shutdown().await;
+                user.shutdown().await;
+            })
+            .await;
+        fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test(flavor = "current_thread")]

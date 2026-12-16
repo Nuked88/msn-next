@@ -3727,6 +3727,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_bytes",
+ "serde_json",
  "spake2",
  "tokio",
  "zeroize",

@@ -606,6 +606,8 @@
   "contacts.addFriendHint": "With an invite code, a QR or a link",
   "contacts.newGroupHint": "A chat with several people",
   "contacts.requests": "Requests",
+  "contact.bot": "BOT",
+  "contact.botHint": "This contact is a program, not a person",
   "contacts.all": "All contacts",
   "chats.pickContact": "Message a contact",
   "chats.empty.title": "No chats yet",
