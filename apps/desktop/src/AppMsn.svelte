@@ -543,10 +543,33 @@
     try { return !isMobile && localStorage.getItem(LIST_COLLAPSED_KEY) === '1' } catch { return false }
   })()
   let listResizing = false
+  // Finestra stretta: la lista si compatta da sola per lasciare spazio alla
+  // chat (senza toccare la scelta salvata) e torna quando si allarga.
+  // `listPeek`: aperta a mano mentre la finestra è stretta.
+  const LIST_NAV_W = 76
+  const CONVERSATION_MIN_W = 440
+  let windowWidth = typeof window !== 'undefined' ? window.innerWidth : 1200
+  let listPeek = false
+  $: narrowWindow = !isMobile && windowWidth > 720 && windowWidth - LIST_NAV_W - listWidth < CONVERSATION_MIN_W
+  $: if (!narrowWindow) listPeek = false
+  $: listHidden = listCollapsed || (narrowWindow && !listPeek)
   // Sul root: anche l'avviso richieste (fuori da <main>) segue la lista.
   $: if (typeof document !== 'undefined') {
     document.documentElement.style.setProperty('--list-w', `${listWidth}px`)
-    document.documentElement.classList.toggle('list-collapsed', listCollapsed)
+    document.documentElement.classList.toggle('list-collapsed', listHidden)
+    // Aperta a mano con la finestra stretta: sopra la chat, non la schiaccia.
+    document.documentElement.classList.toggle('list-overlay', narrowWindow && listPeek && !listCollapsed)
+  }
+
+  function toggleList() {
+    if (listHidden) {
+      if (listCollapsed) setListCollapsed(false)
+      if (narrowWindow) listPeek = true
+    } else if (narrowWindow && !listCollapsed) {
+      listPeek = false
+    } else {
+      setListCollapsed(true)
+    }
   }
   let editingContactName = false
   let profileMuteMenu = false
@@ -729,7 +752,7 @@
         openSettings()
       } else if (!isMobile && (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'b') {
         event.preventDefault()
-        setListCollapsed(!listCollapsed)
+        toggleList()
       }
     }
     window.addEventListener('contextmenu', blockNativeMenu)
@@ -891,7 +914,7 @@
     }
     profileOpen = false
     // Cliccare Chat/Contatti con la lista nascosta la riapre.
-    if (listCollapsed) setListCollapsed(false)
+    if (listHidden) toggleList()
     view = next
   }
 
@@ -1867,6 +1890,7 @@
   }
 
   function selectContact(id: string) {
+    listPeek = false
     openMobileChat()
     selectedPeerId = id
     selectedGroupId = ''
@@ -1881,6 +1905,7 @@
   }
 
   function selectGroup(id: string) {
+    listPeek = false
     openMobileChat()
     selectedGroupId = id
     selectedPeerId = ''
@@ -3152,6 +3177,8 @@
   }
 </script>
 
+<svelte:window bind:innerWidth={windowWidth} />
+
 <main inert={appLocked || privacyCover} class:details-open={detailsOpen} class:roster-open={rosterOpen} class:mobile-chat-open={mobileChatOpen} class:list-resizing={listResizing} class="app-frame">
   <!-- svelte-ignore a11y_no_static_element_interactions -- native window drag has keyboard-accessible controls beside it -->
   <header class="app-titlebar" onmousedown={dragWindow} ondblclick={maximizeWindow}>
@@ -3201,7 +3228,7 @@
       </button>
     </nav>
 
-    <aside class="contacts-pane" aria-hidden={listCollapsed || undefined}>
+    <aside class="contacts-pane" aria-hidden={listHidden || undefined}>
       <header class="pane-header">
         <button class="pane-me avatar-shell me" style={hue(peerId)} aria-haspopup="menu" aria-expanded={statusMenuOpen} title={$t('status.change')} onclick={() => statusMenuOpen = !statusMenuOpen}>
           {#if avatarDataUrl}<img src={avatarDataUrl} alt="" />{:else}<span>{displayName.slice(0, 1).toUpperCase()}</span>{/if}
@@ -3380,15 +3407,16 @@
 
     <button class="roster-scrim" aria-label={$t('conv.closeList')} onclick={() => rosterOpen = false}></button>
 
-    <section class="conversation">
+    <!-- svelte-ignore a11y_no_static_element_interactions -- chiude solo la lista sovrapposta -->
+    <section class="conversation" onpointerdown={() => { if (listPeek) listPeek = false }}>
       <header class="conversation-header">
         <div class="conversation-person">
           <button class="mobile-roster-button" aria-label={$t('conv.openList')} onclick={closeMobileChat}>
             <ArrowLeft size={20} />
           </button>
           {#if !isMobile}
-            <button class="list-toggle" aria-label={listCollapsed ? $t('conv.showList') : $t('conv.hideList')} aria-pressed={!listCollapsed} title={`${listCollapsed ? $t('conv.showList') : $t('conv.hideList')} (${navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl+'}B)`} onclick={() => setListCollapsed(!listCollapsed)}>
-              {#if listCollapsed}<PanelLeftOpen size={19} />{:else}<PanelLeftClose size={19} />{/if}
+            <button class="list-toggle" aria-label={listHidden ? $t('conv.showList') : $t('conv.hideList')} aria-pressed={!listHidden} title={`${listHidden ? $t('conv.showList') : $t('conv.hideList')} (${navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl+'}B)`} onclick={toggleList}>
+              {#if listHidden}<PanelLeftOpen size={19} />{:else}<PanelLeftClose size={19} />{/if}
             </button>
           {/if}
           <button class="conversation-person-open" disabled={!activeContact && !activeGroup} title={$t('conv.details')} onclick={openConversationDetails}>

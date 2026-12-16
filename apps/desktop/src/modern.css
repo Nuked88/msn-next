@@ -1462,6 +1462,18 @@
   .list-resizing .workspace { transition: none; }
   .list-collapsed .workspace { grid-template-columns: var(--nav-w) 0px minmax(0, 1fr); }
   .list-collapsed .contacts-pane { visibility: hidden; border-right: 0; }
+  /* Finestra stretta, lista aperta a mano: pannello sopra la chat. */
+  .list-overlay .workspace { position: relative; grid-template-columns: var(--nav-w) 0px minmax(0, 1fr); }
+  .list-overlay .contacts-pane {
+    position: absolute;
+    z-index: 30;
+    top: 0;
+    bottom: 0;
+    left: var(--nav-w);
+    width: var(--list-w, 320px);
+    box-shadow: 12px 0 32px color-mix(in srgb, #000 35%, transparent);
+  }
+  .list-overlay .conversation { grid-column: 3; grid-row: 1; }
 
   .list-resizer {
     position: absolute;
