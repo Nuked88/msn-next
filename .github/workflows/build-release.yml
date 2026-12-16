@@ -10,6 +10,10 @@ on:
         description: Solo APK Android (lo aggiunge alla release esistente, senza ricrearla)
         type: boolean
         default: false
+      hosted_mac:
+        description: macOS sui runner di GitHub invece che sul Mac di Manuel (runner self-hosted "msnnext-mac")
+        type: boolean
+        default: false
 
 # Un nuovo avvio sullo stesso branch annulla quello vecchio.
 concurrency:
@@ -91,7 +95,9 @@ jobs:
               target/release/bundle/deb/*.deb
               target/release/bundle/appimage/*.AppImage
           - name: macOS Universal
-            os: macos-latest
+            # I runner macOS di GitHub restavano in coda senza partire: di
+            # default si usa il Mac di Manuel registrato come runner.
+            os: ${{ inputs.hosted_mac && 'macos-latest' || 'msnnext-mac' }}
             artifact: macos-universal
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
             bundles: --target universal-apple-darwin --bundles app,dmg
