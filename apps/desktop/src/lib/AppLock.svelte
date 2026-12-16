@@ -134,7 +134,7 @@
     z-index: 10000;
     display: grid;
     place-items: center;
-    padding: max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom));
+    padding: max(24px, var(--safe-top)) 20px max(24px, var(--safe-bottom));
     background:
       radial-gradient(120% 80% at 50% 0%, color-mix(in srgb, var(--blue) 22%, transparent), transparent 70%),
       var(--app-bg);

@@ -585,6 +585,37 @@
   let composing = false
   let toastTimer: ReturnType<typeof setTimeout>
   let messageList: HTMLDivElement
+  // La lista resta incollata in fondo quando si restringe (tastiera Android,
+  // composer che cresce) se l'utente era già sugli ultimi messaggi.
+  let messagesPinned = true
+  let messagesObserver: ResizeObserver | undefined
+  let observedMessageList: HTMLDivElement | undefined
+
+  function trackMessagesScroll() {
+    if (!messageList) return
+    messagesPinned = messageList.scrollHeight - messageList.scrollTop - messageList.clientHeight < 48
+  }
+
+  function observeMessageList(list: HTMLDivElement | undefined) {
+    if (list === observedMessageList || typeof ResizeObserver === 'undefined') return
+    messagesObserver?.disconnect()
+    observedMessageList = list
+    if (!list) return
+    messagesObserver = new ResizeObserver(() => {
+      if (messagesPinned) list.scrollTop = list.scrollHeight
+    })
+    messagesObserver.observe(list)
+  }
+
+  $: observeMessageList(messageList)
+  $: if (appLocked) blurActiveField()
+
+  // Toglie il fuoco al campo attivo: chiude la tastiera di sistema e impedisce
+  // che Android la riapra al ritorno nell'app (es. sopra la schermata del PIN).
+  function blurActiveField() {
+    const active = typeof document !== 'undefined' ? document.activeElement : null
+    if (active instanceof HTMLElement && active !== document.body) active.blur()
+  }
   let messageEditor: HTMLDivElement
   let windowFocused = true
   let notificationMutes = loadNotificationMutes()
@@ -676,7 +707,7 @@
     media.addEventListener('change', syncSystemTheme)
     applyTheme()
     // Tasto indietro Android / gesto: chiude la chat e torna alla lista.
-    const onPopState = () => { mobileChatOpen = false; detailsOpen = false }
+    const onPopState = () => { blurActiveField(); mobileChatOpen = false; detailsOpen = false }
     window.addEventListener('popstate', onPopState)
 
     let unlisten: UnlistenFn | undefined
@@ -761,6 +792,7 @@
     }).then((stop) => unlistenDrop = stop)
 
     return () => {
+      messagesObserver?.disconnect()
       window.removeEventListener('popstate', onPopState)
       unlisten?.()
       unlistenDrop?.()
@@ -1259,6 +1291,7 @@
     // Copre subito le chat: al ritorno restano nascoste finché non si decide
     // se bloccare (anche nell'anteprima delle app recenti su Android).
     privacyCover = true
+    blurActiveField()
     hiddenAt ??= Date.now()
     if (autoLockTimer) clearTimeout(autoLockTimer)
     if (lockStatus.lockAfterSecs === 0) void lockNow()
@@ -1802,8 +1835,13 @@
     attachmentPreviews = { ...Object.fromEntries(kept), [id]: dataUrl }
   }
 
+  // Solo con mouse e tastiera fisica: su mobile il fuoco automatico apre la
+  // tastiera di sistema (aprendo una chat, o al ritorno nell'app anche sopra
+  // la schermata del PIN). Lì la tastiera si apre solo toccando il campo.
   async function focusComposer() {
+    if (isMobile || appLocked || privacyCover) return
     await tick()
+    if (appLocked || privacyCover) return
     if (messageEditor && messageEditor.getAttribute('contenteditable') === 'true') {
       messageEditor.focus()
     }
@@ -1817,6 +1855,7 @@
 
   function closeMobileChat() {
     if (!mobileChatOpen) return
+    blurActiveField()
     if (isMobile && history.state?.msnnextChat) history.back()
     else mobileChatOpen = false
   }
@@ -2162,6 +2201,7 @@
   }
 
   function scrollMessages() {
+    messagesPinned = true
     void tick().then(() =>
       messageList?.scrollTo({ top: messageList.scrollHeight, behavior: 'smooth' })
     )
@@ -3017,7 +3057,7 @@
   }
 </script>
 
-<main class:details-open={detailsOpen} class:roster-open={rosterOpen} class:mobile-chat-open={mobileChatOpen} class:list-resizing={listResizing} class="app-frame">
+<main inert={appLocked || privacyCover} class:details-open={detailsOpen} class:roster-open={rosterOpen} class:mobile-chat-open={mobileChatOpen} class:list-resizing={listResizing} class="app-frame">
   <!-- svelte-ignore a11y_no_static_element_interactions -- native window drag has keyboard-accessible controls beside it -->
   <header class="app-titlebar" onmousedown={dragWindow} ondblclick={maximizeWindow}>
     <div class="wordmark" aria-label="msnnext">
@@ -3179,7 +3219,7 @@
               <span class="contact-copy">
                 <strong>{request.name}</strong>
                 <small>{$t(request.viaInvite ? 'contactRequest.usedInvite' : 'contactRequest.wants', { name: request.name })}</small>
-                <small class="contact-request-fingerprint">{$t('contactRequest.fingerprint', { fingerprint: request.fingerprint })}</small>
+                {#if request.fingerprint}<small class="contact-request-fingerprint">{$t('contactRequest.fingerprint', { fingerprint: request.fingerprint })}</small>{/if}
               </span>
               <span class="request-actions">
                 <button class="secondary-button" onclick={() => rejectContactRequest(request.peerId)}>{$t('offer.decline')}</button>
@@ -3289,7 +3329,7 @@
       </header>
 
       <div class="conversation-stage">
-        <div class="messages" bind:this={messageList} aria-live="polite">
+        <div class="messages" bind:this={messageList} onscroll={trackMessagesScroll} aria-live="polite">
           {#if !activeContact && !activeGroup}
             <div class="welcome">
               <div class="welcome-illustration" aria-hidden="true">
@@ -3552,6 +3592,7 @@
               class="message-editor"
               class:disabled={!canSend}
               contenteditable={canSend}
+              enterkeyhint="send"
               role="textbox"
               tabindex={canSend ? 0 : -1}
               aria-label={$t('composer.message')}
@@ -3576,7 +3617,9 @@
             <button type="button" class="composer-tool nudge-tool" disabled={!ready || !!activeGroup} aria-label={$t('composer.nudge')} title={$t('composer.nudge')} onclick={sendNudge}><Zap size={19} /></button>
             <button type="button" class="composer-tool" disabled={!canSend || fileSending} aria-label={$t('composer.sendFile')} title={$t('composer.sendFile')} onclick={chooseFile}><Paperclip size={19} /></button>
           </div>
-          <button type="submit" class="send-button" disabled={!canSend || !messageText.trim()} aria-label={$t('composer.send')} title={$t('composer.send')}><Send size={18} /></button>
+          <!-- mousedown/pointerdown senza fuoco: su mobile il campo resta attivo
+               e la tastiera non si chiude a ogni messaggio inviato. -->
+          <button type="submit" class="send-button" onpointerdown={(event) => event.preventDefault()} onmousedown={(event) => event.preventDefault()} disabled={!canSend || !messageText.trim()} aria-label={$t('composer.send')} title={$t('composer.send')}><Send size={18} /></button>
         </form>
         <small class="composer-hint">{$t('composer.hint')}</small>
       </footer>

@@ -221,7 +221,7 @@
     z-index: 10001;
     display: flex;
     flex-direction: column;
-    padding: max(14px, env(safe-area-inset-top)) 16px max(20px, env(safe-area-inset-bottom));
+    padding: max(14px, var(--safe-top)) 16px max(20px, var(--safe-bottom));
     background:
       radial-gradient(120% 80% at 50% 0%, color-mix(in srgb, var(--blue) 22%, transparent), transparent 70%),
       var(--app-bg);

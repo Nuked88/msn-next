@@ -1,4 +1,10 @@
 :root {
+  /* Inset delle barre di sistema. Su Android li imposta MainActivity (via
+     main.ts) con i valori veri; altrove valgono quelli del browser. */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
   font-family: "Segoe UI Variable", "Segoe UI", Tahoma, sans-serif;
   font-size: 125%;
   color: #18314f;
@@ -398,8 +404,8 @@ button:disabled {
   justify-content: space-between;
   /* Safe-area: riempi statusbar/notch con lo sfondo della titlebar (mobile).
      Su desktop gli env() valgono 0. */
-  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) 0
-    calc(15px + env(safe-area-inset-left, 0px));
+  padding: var(--safe-top) var(--safe-right) 0
+    calc(15px + var(--safe-left));
   border-bottom: 1px solid var(--line);
   color: var(--title-ink);
   /* Headbar flat: niente gradiente né gloss, solo colore pieno. */
@@ -1960,9 +1966,9 @@ button:disabled {
 .composer-wrap {
   position: relative;
   z-index: 7;
-  padding: 0 calc(13px + env(safe-area-inset-right, 0px))
-    calc(9px + env(safe-area-inset-bottom, 0px))
-    calc(13px + env(safe-area-inset-left, 0px));
+  padding: 0 calc(13px + var(--safe-right))
+    calc(9px + var(--safe-bottom))
+    calc(13px + var(--safe-left));
   border-top: 1px solid var(--line-strong);
   background:
     linear-gradient(180deg, var(--surface-soft), var(--surface));
@@ -3682,7 +3688,7 @@ span.draft-emoticon { width: auto; font-size: 1.2em; }
   position: fixed;
   z-index: 95;
   right: 17px;
-  top: calc(54px + env(safe-area-inset-top, 0px));
+  top: calc(54px + var(--safe-top));
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -3695,7 +3701,7 @@ span.draft-emoticon { width: auto; font-size: 1.2em; }
   .contact-requests {
     left: 12px;
     right: 12px;
-    top: calc(10px + max(env(safe-area-inset-top, 0px), 40px));
+    top: calc(10px + max(var(--safe-top), 40px));
     max-width: none;
   }
 }
@@ -3736,7 +3742,7 @@ span.draft-emoticon { width: auto; font-size: 1.2em; }
 
 .contact-request-backdrop {
   z-index: 96;
-  padding-top: max(env(safe-area-inset-top, 0px), 40px);
+  padding-top: max(var(--safe-top), 40px);
 }
 
 .contact-request-modal {
@@ -3858,11 +3864,11 @@ span.draft-emoticon { width: auto; font-size: 1.2em; }
   /* La titlebar è la prima riga (42px fissi) della griglia: allargala per la
      safe-area così il suo contenuto non sborda nel workspace. */
   .app-frame {
-    grid-template-rows: calc(42px + max(env(safe-area-inset-top, 0px), 40px)) minmax(0, 1fr);
+    grid-template-rows: calc(42px + max(var(--safe-top), 40px)) minmax(0, 1fr);
   }
 
   .app-titlebar {
-    padding-top: max(env(safe-area-inset-top, 0px), 40px);
+    padding-top: max(var(--safe-top), 40px);
     padding-left: 10px;
   }
 
@@ -3879,7 +3885,7 @@ span.draft-emoticon { width: auto; font-size: 1.2em; }
   .contacts-pane {
     position: fixed;
     z-index: 35;
-    top: calc(42px + max(env(safe-area-inset-top, 0px), 40px));
+    top: calc(42px + max(var(--safe-top), 40px));
     bottom: 0;
     left: 0;
     width: min(310px, 88vw);
@@ -3894,7 +3900,7 @@ span.draft-emoticon { width: auto; font-size: 1.2em; }
   .roster-scrim {
     position: fixed;
     z-index: 34;
-    inset: calc(42px + max(env(safe-area-inset-top, 0px), 40px)) 0 0;
+    inset: calc(42px + max(var(--safe-top), 40px)) 0 0;
     display: block;
     border: 0;
     background: var(--scrim);
@@ -4086,7 +4092,7 @@ span.draft-emoticon { width: auto; font-size: 1.2em; }
   position: fixed;
   z-index: 94;
   right: 17px;
-  bottom: calc(128px + env(safe-area-inset-bottom, 0px));
+  bottom: calc(128px + var(--safe-bottom));
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -4122,7 +4128,7 @@ span.draft-emoticon { width: auto; font-size: 1.2em; }
   position: fixed;
   z-index: 94;
   right: 17px;
-  bottom: calc(128px + env(safe-area-inset-bottom, 0px));
+  bottom: calc(128px + var(--safe-bottom));
   display: inline-flex;
   align-items: center;
   gap: 6px;

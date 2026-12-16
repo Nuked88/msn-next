@@ -9,6 +9,11 @@
 #   chiamata via JNI da android_update.rs falliva con NoSuchMethodError;
 # - niente backup: l'identità e la cronologia non devono finire nel backup
 #   automatico di Google né nei trasferimenti tra dispositivi.
+# - tastiera e barre di sistema: con l'edge-to-edge del template Android
+#   sposta in su tutta la finestra quando si apre la tastiera (la barra in
+#   alto e gli ultimi messaggi finiscono sotto la status bar). MainActivity
+#   invece ridimensiona la WebView sopra la tastiera (adjustResize + padding
+#   dell'inset IME) e passa all'interfaccia gli inset veri delle barre.
 # Idempotente: si può rilanciare dopo ogni `android init`.
 # Uso: scripts/patch-android-project.sh [apps/desktop/src-tauri/gen/android]
 set -euo pipefail
@@ -60,6 +65,15 @@ if ! grep -q 'msnnext: FileProvider' "$PROGUARD" 2>/dev/null; then
 PRO
 fi
 
+# Il ponte degli inset (MainActivity.InsetsBridge) è chiamato solo dalla pagina.
+if ! grep -q 'msnnext: JavascriptInterface' "$PROGUARD" 2>/dev/null; then
+  cat >> "$PROGUARD" <<'PRO'
+
+# msnnext: methods called from the page through addJavascriptInterface.
+-keepclassmembers class * { @android.webkit.JavascriptInterface <methods>; }
+PRO
+fi
+
 # Backup disattivato: allowBackup copre Android <= 11, le regole di estrazione
 # coprono backup cloud e trasferimento tra dispositivi da Android 12.
 if ! grep -q 'android:allowBackup' "$MANIFEST"; then
@@ -89,5 +103,82 @@ cat > "$EXTRACTION" <<'XML'
     </device-transfer>
 </data-extraction-rules>
 XML
+
+# La tastiera ridimensiona la finestra invece di spostarla (vedi MainActivity).
+if ! grep -q 'android:windowSoftInputMode' "$MANIFEST"; then
+  perl -0pi -e 's|android:name="\.MainActivity"|android:name=".MainActivity"\n            android:windowSoftInputMode="adjustResize"|' "$MANIFEST"
+  grep -q 'android:windowSoftInputMode="adjustResize"' "$MANIFEST" || {
+    echo "Impossibile impostare windowSoftInputMode in $MANIFEST" >&2
+    exit 1
+  }
+fi
+
+ACTIVITY="$(find "$MAIN/java" -name MainActivity.kt | head -n 1)"
+if [[ -z "$ACTIVITY" ]]; then
+  echo "MainActivity.kt non trovata in $MAIN/java" >&2
+  exit 1
+fi
+PACKAGE_LINE="$(grep -m1 '^package ' "$ACTIVITY")"
+{
+  echo "$PACKAGE_LINE"
+  cat <<'KOTLIN'
+
+import android.os.Bundle
+import android.view.View
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import androidx.activity.enableEdgeToEdge
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+
+// msnnext: generata da scripts/patch-android-project.sh, non modificarla qui.
+// Con l'edge-to-edge Android non ridimensiona più la finestra quando si apre
+// la tastiera e la sposta in su: qui la WebView si restringe sopra la
+// tastiera (padding pari all'inset IME) e l'interfaccia riceve gli inset veri
+// delle barre di sistema come variabili CSS (--safe-*), perché
+// env(safe-area-inset-*) nella WebView non è affidabile.
+class MainActivity : TauriActivity() {
+  @Volatile private var insetsJson = "{}"
+  private var webView: WebView? = null
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    enableEdgeToEdge()
+    super.onCreate(savedInstanceState)
+    val content = findViewById<View>(android.R.id.content)
+    ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
+      val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+      val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+      val keyboard = insets.isVisible(WindowInsetsCompat.Type.ime()) && ime.bottom > bars.bottom
+      view.setPadding(0, 0, 0, if (keyboard) ime.bottom else 0)
+      val density = resources.displayMetrics.density
+      fun dp(px: Int) = px / density
+      insetsJson = "{\"top\":${dp(bars.top)},\"right\":${dp(bars.right)}," +
+        "\"bottom\":${if (keyboard) 0f else dp(bars.bottom)},\"left\":${dp(bars.left)},\"keyboard\":$keyboard}"
+      publishInsets()
+      // Gli inset li gestisce la pagina tramite --safe-*: la WebView non li
+      // riapplica una seconda volta.
+      WindowInsetsCompat.CONSUMED
+    }
+  }
+
+  override fun onWebViewCreate(webView: WebView) {
+    this.webView = webView
+    webView.addJavascriptInterface(InsetsBridge(), "MsnNativeInsets")
+    findViewById<View>(android.R.id.content)?.let { ViewCompat.requestApplyInsets(it) }
+  }
+
+  private fun publishInsets() {
+    val target = webView ?: return
+    val json = insetsJson
+    target.post { target.evaluateJavascript("window.__msnInsets && window.__msnInsets($json)", null) }
+  }
+
+  inner class InsetsBridge {
+    @JavascriptInterface
+    fun get(): String = insetsJson
+  }
+}
+KOTLIN
+} > "$ACTIVITY"
 
 echo "Progetto Android pronto per gli aggiornamenti APK: $PROJECT"

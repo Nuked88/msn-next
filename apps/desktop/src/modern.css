@@ -329,9 +329,9 @@
 
 /* ---------- Barra di scrittura ---------- */
 .composer-wrap {
-  padding: 8px calc(12px + env(safe-area-inset-right, 0px))
-    calc(10px + env(safe-area-inset-bottom, 0px))
-    calc(12px + env(safe-area-inset-left, 0px));
+  padding: 8px calc(12px + var(--safe-right))
+    calc(10px + var(--safe-bottom))
+    calc(12px + var(--safe-left));
   border-top: 0;
   background: var(--chat-bg);
   box-shadow: none;
@@ -434,7 +434,7 @@
 .emoji-picker { bottom: calc(100% - 2px); border-radius: var(--radius-lg); }
 
 .file-offers,
-.file-offers-pill { bottom: calc(80px + env(safe-area-inset-bottom, 0px)); }
+.file-offers-pill { bottom: calc(80px + var(--safe-bottom)); }
 
 /* ---------- Finestre e pannelli ---------- */
 .modal { border-radius: 20px; border-color: var(--line); }
@@ -453,7 +453,7 @@
   :root { --tap: 42px; --row-h: 70px; }
 
   /* La titlebar diventa solo lo spazio della statusbar. */
-  .app-frame { grid-template-rows: max(env(safe-area-inset-top, 0px), 28px) minmax(0, 1fr); }
+  .app-frame { grid-template-rows: max(var(--safe-top), 28px) minmax(0, 1fr); }
   .app-titlebar { padding: 0; border: 0; overflow: hidden; background: var(--surface); }
   .app-titlebar > * { display: none; }
   .roster-update { display: grid !important; color: var(--blue-strong) !important; }
@@ -494,8 +494,8 @@
   .new-chat-fab {
     position: absolute;
     z-index: 5;
-    right: calc(18px + env(safe-area-inset-right, 0px));
-    bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+    right: calc(18px + var(--safe-right));
+    bottom: calc(20px + var(--safe-bottom));
     width: 56px;
     height: 56px;
     display: grid;
@@ -530,7 +530,7 @@
   .messages { padding: 10px 10px 14px; }
   .bubble { max-width: 84%; }
 
-  .composer-wrap { padding-left: calc(8px + env(safe-area-inset-left, 0px)); padding-right: calc(8px + env(safe-area-inset-right, 0px)); }
+  .composer-wrap { padding-left: calc(8px + var(--safe-left)); padding-right: calc(8px + var(--safe-right)); }
   .composer-tool { width: 38px; height: 38px; }
   .send-button { width: 46px; height: 46px; }
 
@@ -541,8 +541,8 @@
   .modal-backdrop { align-items: end; padding: 0; }
   .modal {
     width: 100%;
-    max-height: calc(100vh - max(env(safe-area-inset-top, 0px), 28px) - 12px);
-    padding-bottom: env(safe-area-inset-bottom, 0px);
+    max-height: calc(100vh - max(var(--safe-top), 28px) - 12px);
+    padding-bottom: var(--safe-bottom);
     border-width: 1px 0 0;
     border-radius: 22px 22px 0 0;
     animation: sheet-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -551,7 +551,7 @@
     width: 100vw;
     height: 100%;
     max-height: none;
-    padding: max(env(safe-area-inset-top, 0px), 28px) 0 env(safe-area-inset-bottom, 0px) !important;
+    padding: max(var(--safe-top), 28px) 0 var(--safe-bottom) !important;
     border: 0;
     border-radius: 0;
   }
@@ -564,7 +564,7 @@
     inset: auto 0 0 0 !important;
     width: auto !important;
     max-width: none !important;
-    padding: 10px 10px calc(14px + env(safe-area-inset-bottom, 0px));
+    padding: 10px 10px calc(14px + var(--safe-bottom));
     border-radius: 20px 20px 0 0;
     animation: sheet-in 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
@@ -582,7 +582,7 @@
 
   .context-scrim { background: var(--scrim); }
 
-  .emoji-picker { position: fixed; z-index: 92; inset: auto 0 0 0; width: auto; max-height: 55vh; padding-bottom: env(safe-area-inset-bottom, 0px); border-radius: 20px 20px 0 0; }
+  .emoji-picker { position: fixed; z-index: 92; inset: auto 0 0 0; width: auto; max-height: 55vh; padding-bottom: var(--safe-bottom); border-radius: 20px 20px 0 0; }
   .emoji-grid { grid-template-columns: repeat(auto-fill, minmax(64px, 1fr)); }
 }
 
@@ -1183,11 +1183,11 @@
     position: fixed;
     z-index: 40;
     inset: auto 0 0 0;
-    height: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px));
+    height: calc(var(--tabbar-h) + var(--safe-bottom));
     flex-direction: row;
     justify-content: space-around;
     gap: 0;
-    padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+    padding: 6px 8px calc(6px + var(--safe-bottom));
     border-top: 1px solid var(--line-soft);
     border-right: 0;
     background: color-mix(in srgb, var(--surface) 90%, transparent);
@@ -1201,7 +1201,7 @@
   .nav-spacer,
   .nav-me { display: none !important; }
 
-  .contacts-pane { bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px)); }
+  .contacts-pane { bottom: calc(var(--tabbar-h) + var(--safe-bottom)); }
   .contact-list { padding-bottom: 90px; }
   .new-chat-fab { bottom: 18px; }
 
@@ -1213,7 +1213,7 @@
   .status-menu { left: 0; bottom: 0; }
 
   .modal-backdrop.settings-page {
-    inset: max(env(safe-area-inset-top, 0px), 28px) 0 calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px)) 0;
+    inset: max(var(--safe-top), 28px) 0 calc(var(--tabbar-h) + var(--safe-bottom)) 0;
   }
   .settings-page .modal.settings-modal { padding: 0 !important; grid-template-rows: auto minmax(0, 1fr) auto; }
   .settings-page .settings-header { min-height: 0; padding: 10px 16px 8px; border: 0; }
@@ -1269,8 +1269,8 @@
     cursor: pointer;
   }
 
-  .contact-requests { top: auto; bottom: calc(var(--tabbar-h) + 12px + env(safe-area-inset-bottom, 0px)); left: 12px; right: 12px; }
-  .mobile-chat-open .contact-requests { bottom: calc(80px + env(safe-area-inset-bottom, 0px)); }
+  .contact-requests { top: auto; bottom: calc(var(--tabbar-h) + 12px + var(--safe-bottom)); left: 12px; right: 12px; }
+  .mobile-chat-open .contact-requests { bottom: calc(80px + var(--safe-bottom)); }
 }
 
 /* =====================================================================
@@ -1363,7 +1363,7 @@
 .contact-name-row input { height: 34px; padding: 0 10px; border: 1px solid var(--line); }
 
 @media (max-width: 720px) {
-  .contact-requests { left: 12px; right: 12px; width: auto; top: calc(max(env(safe-area-inset-top, 0px), 28px) + 104px); bottom: auto; }
+  .contact-requests { left: 12px; right: 12px; width: auto; top: calc(max(var(--safe-top), 28px) + 104px); bottom: auto; }
   .settings-page .modal.settings-modal { grid-template-rows: auto minmax(0, 1fr) auto; }
   .settings-page .settings-header { padding: 10px 16px 8px; }
   .settings-page .settings-panel { padding: 14px 14px 28px; }
@@ -1423,8 +1423,8 @@
     position: fixed;
     z-index: 45;
     inset: 0;
-    padding-top: max(env(safe-area-inset-top, 0px), 28px);
-    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-top: max(var(--safe-top), 28px);
+    padding-bottom: var(--safe-bottom);
     border: 0;
     animation: sheet-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
@@ -1507,4 +1507,15 @@
      lista nascosta resta il badge su Contatti. */
   .contact-requests { width: calc(var(--list-w, 320px) - 24px); }
   .list-collapsed .contact-requests { display: none; }
+}
+
+/* Tastiera Android aperta (classe messa da lib/nativeInsets.ts): la barra
+   delle schede e il pulsante "nuova chat" si tolgono di mezzo, così lo
+   spazio sopra la tastiera resta al contenuto e al campo che si sta usando. */
+@media (max-width: 720px) {
+  .keyboard-open .app-nav { visibility: hidden; transform: translateY(110%); transition: none; }
+  .keyboard-open .contacts-pane { bottom: 0; }
+  .keyboard-open .new-chat-fab { display: none !important; }
+  .keyboard-open .modal-backdrop.settings-page { bottom: 0; }
+  .keyboard-open .modal { max-height: calc(100vh - max(var(--safe-top), 28px) - 4px); }
 }

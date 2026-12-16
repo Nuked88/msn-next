@@ -28,8 +28,12 @@
   let input: HTMLInputElement | undefined = $state()
   const dots = $derived(expected || Math.max(4, value.length))
 
-  // Su touch il campo nascosto non prende il fuoco: si usa solo il tastierino.
-  const touch = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches
+  // Su touch (o su Android/iOS anche se il puntatore non è "coarse") non c'è
+  // il campo nascosto: si usa solo il tastierino.
+  const touch = typeof window !== 'undefined' && (
+    window.matchMedia?.('(pointer: coarse)').matches ||
+    /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+  )
 
   export function focus() {
     if (touch) return
@@ -62,23 +66,34 @@
 </script>
 
 <div class="pin-pad" class:shake>
-  <label class="pin-pad-field">
-    <span class="sr-only">{$t('lock.pin')}</span>
-    <input
-      bind:this={input}
-      value={value}
-      type="password"
-      inputmode="none"
-      autocomplete="off"
-      maxlength={expected || maxLength}
-      {disabled}
-      oninput={(event) => changed(event.currentTarget.value)}
-      onkeydown={onKeydown}
-    />
-    <span class="pin-pad-dots" aria-hidden="true">
-      {#each Array(dots) as _, index (index)}<i class:filled={index < value.length}></i>{/each}
-    </span>
-  </label>
+  <!-- Su touch niente campo di testo: un campo, anche nascosto e con
+       inputmode="none", può prendere il fuoco e su Android aprire la
+       tastiera di sistema sopra il tastierino. -->
+  {#if touch}
+    <div class="pin-pad-field" role="status" aria-label={$t('lock.pin')}>
+      <span class="pin-pad-dots" aria-hidden="true">
+        {#each Array(dots) as _, index (index)}<i class:filled={index < value.length}></i>{/each}
+      </span>
+    </div>
+  {:else}
+    <label class="pin-pad-field">
+      <span class="sr-only">{$t('lock.pin')}</span>
+      <input
+        bind:this={input}
+        value={value}
+        type="password"
+        inputmode="none"
+        autocomplete="off"
+        maxlength={expected || maxLength}
+        {disabled}
+        oninput={(event) => changed(event.currentTarget.value)}
+        onkeydown={onKeydown}
+      />
+      <span class="pin-pad-dots" aria-hidden="true">
+        {#each Array(dots) as _, index (index)}<i class:filled={index < value.length}></i>{/each}
+      </span>
+    </label>
+  {/if}
 
   <div class="pin-pad-keys">
     {#each ['1', '2', '3', '4', '5', '6', '7', '8', '9'] as digit (digit)}
