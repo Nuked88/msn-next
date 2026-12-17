@@ -747,7 +747,7 @@ mod behaviour {
             request_response::cbor::Behaviour<SealedDeviceMessage, SealedDeviceMessage>,
         pub(crate) invite:
             request_response::cbor::Behaviour<invite::InviteRequest, invite::InviteResponse>,
-        pub(crate) mdns: mdns::tokio::Behaviour,
+        pub(crate) mdns: Toggle<mdns::tokio::Behaviour>,
         pub(crate) identify: identify::Behaviour,
         pub(crate) kad: kad::Behaviour<kad::store::MemoryStore>,
         pub(crate) autonat: autonat::Behaviour,
@@ -858,9 +858,14 @@ struct SyncConnections<'a> {
 fn build_swarm(
     identity: Keypair,
     relay_server_enabled: bool,
+    lan_discovery: bool,
 ) -> Result<Swarm<Behaviour>, Box<dyn Error>> {
     let local_peer_id = PeerId::from(identity.public());
-    let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), local_peer_id)?;
+    let mdns = Toggle::from(
+        lan_discovery
+            .then(|| mdns::tokio::Behaviour::new(mdns::Config::default(), local_peer_id))
+            .transpose()?,
+    );
 
     Ok(libp2p::SwarmBuilder::with_existing_identity(identity)
         .with_tokio()
@@ -1057,7 +1062,7 @@ async fn run_node(
         .account_root()?
         .filter(|root| root.clone().sanitize());
     let account_proof = own_account_proof(&account_root, local_peer_id);
-    let mut swarm = build_swarm(identity, args.relay_server)?;
+    let mut swarm = build_swarm(identity, args.relay_server, args.lan_discovery)?;
 
     swarm.listen_on(args.listen.clone())?;
     swarm.listen_on(args.listen_tcp.clone())?;
@@ -5202,9 +5207,7 @@ impl Node {
                                 )),
                             );
                         }
-                        if received_through < latest_seq
-                            || accepted_through < history.latest_sync_seq()?
-                        {
+                        if sync_unfinished(history, peer, &records, latest_seq)? {
                             let descriptor = local_device_descriptor(
                                 local_peer_id,
                                 display_name,
@@ -5279,9 +5282,7 @@ impl Node {
                             applied: applied.applied,
                             paired: false,
                         });
-                        if received_through < latest_seq
-                            || accepted_through < history.latest_sync_seq()?
-                        {
+                        if sync_unfinished(history, peer, &records, latest_seq)? {
                             let descriptor = local_device_descriptor(
                                 local_peer_id,
                                 display_name,
@@ -10599,6 +10600,26 @@ fn relay_emoticon_offers(
     offers
 }
 
+/// Dopo una risposta di sync: serve un altro giro? Solo se l'altro
+/// dispositivo ha mandato record e ne ha ancora, o se noi abbiamo record che
+/// non ha confermato. Confrontare i cursori con `latest_sync_seq` non basta:
+/// il contatore conta anche le righe compattate, e quando in fondo al log
+/// ci sono solo buchi i cursori non lo raggiungono mai. I due dispositivi
+/// si rimandavano il sync a vuoto all'infinito.
+fn sync_unfinished(
+    history: &History,
+    peer: PeerId,
+    received: &[history::SyncRecord],
+    remote_latest_seq: u64,
+) -> Result<bool, Box<dyn Error>> {
+    let more_to_receive = received
+        .last()
+        .is_some_and(|record| record.seq < remote_latest_seq);
+    let (_, sent_seq) = history.sync_cursors(&peer.to_string())?;
+    let more_to_send = !history.sync_records_since(sent_seq, 1)?.is_empty();
+    Ok(more_to_receive || more_to_send)
+}
+
 fn send_device_sync(
     swarm: &mut Swarm<Behaviour>,
     history: &History,
@@ -11271,6 +11292,10 @@ pub struct ClientConfig {
     bootstrap: Vec<Multiaddr>,
     relays: Vec<Multiaddr>,
     relay_server: bool,
+    /// Scoperta dei peer sulla LAN via mDNS. I test la spengono: sulla stessa
+    /// macchina ogni nodo vedrebbe quelli degli altri test in parallelo e la
+    /// DHT si riempirebbe di peer estranei (e poi spenti).
+    lan_discovery: bool,
     identity: PathBuf,
     identity_bytes: Option<Vec<u8>>,
     ml_dsa_seed: Option<[u8; 32]>,
@@ -11356,6 +11381,7 @@ impl ClientConfig {
             bootstrap: relays.clone(),
             relays,
             relay_server: false,
+            lan_discovery: true,
             identity: data_dir.join("identity.key"),
             identity_bytes: None,
             ml_dsa_seed: None,
@@ -11436,6 +11462,7 @@ impl ClientConfig {
             bootstrap,
             relays,
             relay_server,
+            lan_discovery: true,
             identity,
             identity_bytes: None,
             ml_dsa_seed: None,
@@ -11493,28 +11520,39 @@ mod tests {
         ));
     }
 
-    async fn receive_until(
-        events: &mut mpsc::UnboundedReceiver<ClientEvent>,
-        predicate: impl Fn(&ClientEvent) -> bool,
-    ) -> ClientEvent {
-        receive_until_within(events, Duration::from_secs(15), predicate).await
+    #[track_caller]
+    fn receive_until<'a>(
+        events: &'a mut mpsc::UnboundedReceiver<ClientEvent>,
+        predicate: impl Fn(&ClientEvent) -> bool + 'a,
+    ) -> impl std::future::Future<Output = ClientEvent> + 'a {
+        receive_until_within(events, Duration::from_secs(15), predicate)
     }
 
-    async fn receive_until_within(
-        events: &mut mpsc::UnboundedReceiver<ClientEvent>,
+    /// `#[track_caller]` su una fn che restituisce il future: in caso di
+    /// timeout il panic indica il passo del test che aspettava, non questa
+    /// funzione.
+    #[track_caller]
+    fn receive_until_within<'a>(
+        events: &'a mut mpsc::UnboundedReceiver<ClientEvent>,
         limit: Duration,
-        predicate: impl Fn(&ClientEvent) -> bool,
-    ) -> ClientEvent {
-        tokio::time::timeout(limit, async {
-            loop {
-                let event = events.recv().await.expect("canale eventi chiuso");
-                if predicate(&event) {
-                    return event;
+        predicate: impl Fn(&ClientEvent) -> bool + 'a,
+    ) -> impl std::future::Future<Output = ClientEvent> + 'a {
+        let caller = std::panic::Location::caller();
+        async move {
+            match tokio::time::timeout(limit, async {
+                loop {
+                    let event = events.recv().await.expect("canale eventi chiuso");
+                    if predicate(&event) {
+                        return event;
+                    }
                 }
+            })
+            .await
+            {
+                Ok(event) => event,
+                Err(_) => panic!("evento client non ricevuto in tempo (atteso a {caller})"),
             }
-        })
-        .await
-        .expect("evento client non ricevuto in tempo")
+        }
     }
 
     fn available_udp_port() -> u16 {
@@ -11523,6 +11561,40 @@ mod tests {
             .local_addr()
             .unwrap()
             .port()
+    }
+
+    /// Un sync che non porta niente non ne fa partire un altro: con buchi in
+    /// fondo al log (righe compattate) i cursori non raggiungono mai
+    /// `latest_sync_seq` e i dispositivi si rimandavano il sync all'infinito.
+    #[test]
+    fn sync_stops_when_nothing_is_left_to_exchange() {
+        let path = std::env::temp_dir().join(format!(
+            "msnnext-sync-unfinished-{}-{}.sqlite3",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::remove_file(&path).ok();
+        let history = History::open(&path, [6; 32]).unwrap();
+        let peer = PeerId::from(Keypair::generate_ed25519().public());
+        history.set_profile_name("prima").unwrap();
+        history.set_profile_name("dopo").unwrap();
+        let latest = history.latest_sync_seq().unwrap();
+
+        // Record nostri non ancora confermati: serve un altro giro.
+        assert!(sync_unfinished(&history, peer, &[], 0).unwrap());
+        history
+            .update_sync_cursors(&peer.to_string(), 0, latest)
+            .unwrap();
+        // L'altro dice di essere più avanti ma non manda niente: le righe
+        // mancanti sono state compattate, non c'è altro da chiedere.
+        assert!(!sync_unfinished(&history, peer, &[], latest + 5).unwrap());
+        // Ha mandato una parte dei suoi record: si continua.
+        let mut partial = history.sync_records_since(0, 1).unwrap();
+        partial[0].seq = 3;
+        assert!(sync_unfinished(&history, peer, &partial, 7).unwrap());
+        assert!(!sync_unfinished(&history, peer, &partial, 3).unwrap());
+        drop(history);
+        fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -12382,7 +12454,7 @@ mod tests {
         let identity = Keypair::generate_ed25519();
         let expected_peer = PeerId::from(identity.public());
 
-        let swarm = build_swarm(identity, false).unwrap();
+        let swarm = build_swarm(identity, false, true).unwrap();
 
         assert_eq!(*swarm.local_peer_id(), expected_peer);
     }
@@ -12396,6 +12468,7 @@ mod tests {
         config.relays.clear();
         config.bootstrap.clear();
         config.notifications = false;
+        config.lan_discovery = false;
         config
     }
 
@@ -12455,8 +12528,12 @@ mod tests {
             self.commands.send(command).unwrap();
         }
 
-        async fn until(&mut self, predicate: impl Fn(&ClientEvent) -> bool) -> ClientEvent {
-            receive_until(&mut self.events, predicate).await
+        #[track_caller]
+        fn until<'a>(
+            &'a mut self,
+            predicate: impl Fn(&ClientEvent) -> bool + 'a,
+        ) -> impl std::future::Future<Output = ClientEvent> + 'a {
+            receive_until(&mut self.events, predicate)
         }
 
         async fn until_secure(&mut self) {
@@ -13116,12 +13193,21 @@ mod tests {
                 let code = recovery_code(&mut pc).await;
                 link_devices(&mut pc, &mut laptop).await;
                 link_devices(&mut pc, &mut phone).await;
+                // Il laptop conosce il telefono solo dopo il primo sync fra i
+                // due: se la revoca arriva prima, non ha nessun dispositivo da
+                // togliere (la revoca firmata resta comunque nell'account).
+                let phone_id = phone.peer.to_string();
+                laptop
+                    .until(|event| {
+                        matches!(event, ClientEvent::DevicesUpdated { devices }
+                            if devices.iter().any(|device| device.peer_id == phone_id))
+                    })
+                    .await;
 
                 pc.send(ClientCommand::RevokeDevice {
                     peer: phone.peer,
                     recovery_code: code,
                 });
-                let phone_id = phone.peer.to_string();
                 pc.until(|event| matches!(event, ClientEvent::DeviceRevoked { peer_id } if *peer_id == phone_id))
                     .await;
 
@@ -13134,6 +13220,23 @@ mod tests {
                 laptop
                     .until(|event| matches!(event, ClientEvent::DeviceSynchronized { peer_id, paired: false, .. } if *peer_id == pc_id))
                     .await;
+                // Finito il sync non ne parte un altro a vuoto: prima i due
+                // dispositivi se lo rimandavano all'infinito, centinaia di
+                // volte al secondo.
+                let mut syncs = 0;
+                let quiet = tokio::time::sleep(Duration::from_secs(2));
+                tokio::pin!(quiet);
+                loop {
+                    tokio::select! {
+                        _ = &mut quiet => break,
+                        Some(event) = laptop.events.recv() => {
+                            if matches!(event, ClientEvent::DeviceSynchronized { .. }) {
+                                syncs += 1;
+                            }
+                        }
+                    }
+                }
+                assert!(syncs <= 3, "sync ripetuto {syncs} volte in 2 secondi");
 
                 pc.shutdown().await;
                 laptop.shutdown().await;
@@ -14282,7 +14385,7 @@ mod tests {
 
     #[tokio::test]
     async fn mininode_serves_the_dht() {
-        let swarm = build_swarm(Keypair::generate_ed25519(), true).unwrap();
+        let swarm = build_swarm(Keypair::generate_ed25519(), true, true).unwrap();
         let relay_peer = PeerId::from(Keypair::generate_ed25519().public());
         let relay = format!("/dns4/relay.example.com/tcp/4001/p2p/{relay_peer}")
             .parse::<Multiaddr>()
