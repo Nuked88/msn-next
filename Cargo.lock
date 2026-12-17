@@ -3702,7 +3702,7 @@ dependencies = [
 
 [[package]]
 name = "msnnext"
-version = "0.8.34"
+version = "0.8.35"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -3728,7 +3728,7 @@ dependencies = [
 
 [[package]]
 name = "msnnext-desktop"
-version = "0.8.34"
+version = "0.8.35"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -3764,7 +3764,7 @@ dependencies = [
 
 [[package]]
 name = "msnnext-protocol"
-version = "0.8.34"
+version = "0.8.35"
 dependencies = [
  "serde",
 ]
