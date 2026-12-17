@@ -28,6 +28,7 @@
   import QRCode from 'qrcode'
   import { sounds } from './lib/sounds'
   import AppLock from './lib/AppLock.svelte'
+  import LockWindowBar from './lib/LockWindowBar.svelte'
   import AppLockSettings from './lib/AppLockSettings.svelte'
   import { disabledLockStatus, shouldLockAfter, type LockStatus, type UnlockOutcome } from './lib/appLock'
   import { t, locale, available as availableLocales } from './lib/i18n'
@@ -4627,6 +4628,9 @@
   <AppLock status={lockStatus} name={displayName} avatar={avatarDataUrl} onunlock={handleUnlock} />
 {:else if !lockChecked || privacyCover}
   <div class="app-lock-cover" aria-hidden="true"></div>
+{/if}
+{#if appWindow && !isMobile && (appLocked || !lockChecked || privacyCover)}
+  <LockWindowBar {appWindow} />
 {/if}
 
 {#if toastText}
