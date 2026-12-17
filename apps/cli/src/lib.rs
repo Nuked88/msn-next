@@ -7578,6 +7578,8 @@ fn thumbnail_data_url(bytes: &[u8]) -> Result<String, Box<dyn Error>> {
 fn prepare_file(tx: &mpsc::UnboundedSender<PreparedFile>, target: FileTarget, path: PathBuf) {
     let tx = tx.clone();
     tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        prepare_gate::wait(&path);
         let manifest = build_manifest(&path).map_err(|error| error.to_string());
         let _ = tx.send(PreparedFile {
             target,
@@ -7585,6 +7587,42 @@ fn prepare_file(tx: &mpsc::UnboundedSender<PreparedFile>, target: FileTarget, pa
             manifest,
         });
     });
+}
+
+/// Nei test trattiene la preparazione di un file finché il test non la
+/// libera: così si verifica in modo deterministico che il loop risponde
+/// mentre un file è in preparazione, invece di sperare che l'hash di un file
+/// enorme sia più lento della rete.
+#[cfg(test)]
+mod prepare_gate {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex};
+
+    static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static RELEASED: Condvar = Condvar::new();
+
+    /// Trattiene `path` finché la guardia resta in vita.
+    pub(super) struct Hold(PathBuf);
+
+    pub(super) fn hold(path: &Path) -> Hold {
+        HELD.lock().unwrap().push(path.to_path_buf());
+        Hold(path.to_path_buf())
+    }
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            let mut held = HELD.lock().unwrap_or_else(|error| error.into_inner());
+            held.retain(|path| *path != self.0);
+            RELEASED.notify_all();
+        }
+    }
+
+    pub(super) fn wait(path: &Path) {
+        let mut held = HELD.lock().unwrap();
+        while held.iter().any(|held| held == path) {
+            held = RELEASED.wait(held).unwrap();
+        }
+    }
 }
 
 fn spawn_finalize(tx: &mpsc::UnboundedSender<VaultJobDone>, peer: PeerId, job: FinalizeJob) {
@@ -13493,7 +13531,7 @@ mod tests {
 
     /// Audit #5: l'hash del file veniva calcolato nel thread del loop, che per
     /// tutto quel tempo non gestiva messaggi né ping. Ora un messaggio arriva
-    /// mentre un file da 1 GB è ancora in preparazione.
+    /// mentre un file grande è ancora in preparazione.
     #[tokio::test(flavor = "current_thread")]
     #[cfg_attr(windows, ignore = "il teardown libp2p può bloccare l'harness Windows")]
     async fn hashing_a_large_file_does_not_block_messages() {
@@ -13501,13 +13539,14 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let source = root.join("grande.bin");
         // File sparso: non occupa disco ma va letto e hashato per intero.
-        // 2 GB: con 1 GB, su una CI veloce e con
-        // gli altri test in parallelo, l'hash poteva finire prima che il
-        // testo facesse il giro della rete.
         fs::File::create(&source)
             .unwrap()
-            .set_len(2 * 1024 * 1024 * 1024)
+            .set_len(256 * 1024 * 1024)
             .unwrap();
+        // La preparazione resta ferma finché il testo non è arrivato: prima
+        // il test contava su un hash da 2 GB più lento della rete, e sotto
+        // carico ogni tanto perdeva la gara.
+        let preparing = prepare_gate::hold(&source);
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
@@ -13533,6 +13572,7 @@ mod tests {
                     matches!(&first, ClientEvent::Message { message } if message.direction == "in"),
                     "il loop era bloccato dall'hash del file: {first:?}"
                 );
+                drop(preparing);
 
                 let ClientEvent::IncomingAttachmentOffered { offer_id, .. } = receive_until_within(
                     &mut alice.events,
