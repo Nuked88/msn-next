@@ -745,6 +745,12 @@ fn worker_is_current(current_generation: Option<u64>, worker_generation: u64) ->
     }
 }
 
+#[cfg(desktop)]
+fn window_state_flags() -> tauri_plugin_window_state::StateFlags {
+    use tauri_plugin_window_state::StateFlags;
+    StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -2005,10 +2011,24 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--autostarted"]),
         ))
+        // Ricorda dimensione, posizione e massimizzazione della finestra tra un
+        // avvio e l'altro. La visibilità no: la decide RunEvent::Ready (avvio
+        // minimizzato nel tray), e le decorazioni restano quelle del config.
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(window_state_flags())
+                .build(),
+        )
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
+                    // La X nasconde nel tray e l'app spesso non esce mai in modo
+                    // pulito (spegnimento del PC): salviamo lo stato adesso.
+                    {
+                        use tauri_plugin_window_state::AppHandleExt;
+                        let _ = window.app_handle().save_window_state(window_state_flags());
+                    }
                     let _ = window.hide();
                     // Il blocco automatico parte anche se la WebView non
                     // segnala la finestra nascosta.
