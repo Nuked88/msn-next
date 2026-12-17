@@ -1833,3 +1833,58 @@
   color: #986400;
   background: var(--yellow-soft);
 }
+
+/* ---- Rifiniture grafiche (dic 2026) ---- */
+
+/* Gli avvisi dei gruppi hanno la stessa pillola dei separatori di giorno:
+   in tema chiaro il fondo azzurro spariva sullo sfondo della chat. */
+.group-notice span {
+  background: color-mix(in srgb, var(--surface-raised) 72%, transparent);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--text-strong) 8%, transparent);
+  backdrop-filter: blur(8px);
+}
+
+/* Niente riga sotto l'ultimo partecipante. */
+.group-management li:last-child { border-bottom: 0; }
+
+/* L'intestazione "Dettagli" (con la X) resta in alto mentre si scorre. */
+.details-pane > header {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--surface);
+}
+
+@media (max-width: 720px) {
+  /* Lo spazio della statusbar passa all'intestazione, così il contenuto
+     scorre sotto di lei e non si vede dietro la statusbar. */
+  .details-pane { padding-top: 0; }
+  .details-pane > header {
+    height: calc(48px + max(var(--safe-top), 28px));
+    padding-top: max(var(--safe-top), 28px);
+  }
+
+  /* Il menu "Nuova chat" nasce dentro la lista (z-index 1): senza questo
+     la barra in basso copriva l'ultima voce ("Nuovo gruppo"). */
+  .contacts-pane:has(.new-chat-menu) { z-index: 50; }
+
+  /* Fogli dal basso opachi: dietro al vetro si vedeva l'alone del
+     pulsante "+" come una macchia sfocata. */
+  .popup-menu { background: var(--surface-raised); }
+}
+
+/* Una parola o un blocco di codice lunghissimo allargava la colonna implicita
+   della griglia: su mobile intestazione, composer e invio uscivano dallo
+   schermo. Colonna fissata alla larghezza disponibile. */
+.conversation { grid-template-columns: minmax(0, 1fr); }
+/* Con un nome lungo i pulsanti a destra dell'intestazione venivano schiacciati
+   e il "⋮" finiva fuori schermo: si accorcia il nome, non i pulsanti. */
+.conversation-person { min-width: 0; }
+.header-actions { flex-shrink: 0; }
+
+/* Il segnaposto ("Scrivi a <nome lungo>…") resta su una riga sola. */
+.composer-field textarea::placeholder {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}

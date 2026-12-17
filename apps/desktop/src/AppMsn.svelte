@@ -1121,7 +1121,7 @@
 
   function lastUpdateCheckLabel() {
     if (!lastUpdateCheck) return $t('update.notChecked')
-    return new Date(lastUpdateCheck).toLocaleString([], {
+    return new Date(lastUpdateCheck).toLocaleString($locale, {
       day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit',
     })
   }
@@ -1787,7 +1787,10 @@
     } else {
       contacts = [...contacts, { ...next, unread: 0 }]
     }
-    if (!selectedPeerId) selectedPeerId = next.peerId
+    if (!selectedPeerId) {
+      selectedPeerId = next.peerId
+      if (!selectedGroupId) scrollMessages(true)
+    }
   }
 
   function toChatMessage(message: ClientMessage): ChatMessage {
@@ -2012,7 +2015,7 @@
 
   function banLabel(ban: GroupBan) {
     if (ban.expiresAtMs === null) return $t('ban.permanent')
-    return $t('ban.until', { date: new Date(ban.expiresAtMs).toLocaleString() })
+    return $t('ban.until', { date: new Date(ban.expiresAtMs).toLocaleString($locale) })
   }
 
   async function revokeDevice(device: LinkedDevice) {
@@ -2068,7 +2071,7 @@
   function deviceStatus(device: LinkedDevice) {
     if (device.online) return $t('device.syncing')
     if (!device.lastSeenMs) return $t('device.neverLinked')
-    return $t('device.lastSeen', { date: new Date(device.lastSeenMs).toLocaleString() })
+    return $t('device.lastSeen', { date: new Date(device.lastSeenMs).toLocaleString($locale) })
   }
 
   async function moderateGroup(memberId: string, value: string) {
@@ -2441,7 +2444,10 @@
   // messaggi. Prima scattava a ogni messaggio o caricamento, anche di altre
   // chat, e riportava giù chi stava scorrendo verso l'alto.
   function scrollMessages(force = false, key?: string) {
-    if (key !== undefined && key !== conversationKey) return
+    // Chiave calcolata qui: `conversationKey` è reattiva e resta indietro
+    // quando più eventi arrivano nello stesso tick (avvio, primo contatto).
+    const openKey = selectedGroupId ? `group:${selectedGroupId}` : selectedPeerId
+    if (key !== undefined && key !== openKey) return
     if (!force && !messagesPinned) return
     messagesPinned = true
     void tick().then(() => {
@@ -3489,8 +3495,13 @@
         {:else}
           {#if searchQuery.trim() || rosterFilter !== 'all'}
             <div class="empty-contacts compact">
-              <strong>{$t('roster.noResults.title')}</strong>
-              <p>{$t('roster.noResults.body')}</p>
+              {#if !searchQuery.trim() && rosterFilter === 'unread'}
+                <strong>{$t('roster.noUnread.title')}</strong>
+                <p>{$t('roster.noUnread.body')}</p>
+              {:else}
+                <strong>{$t('roster.noResults.title')}</strong>
+                <p>{$t('roster.noResults.body')}</p>
+              {/if}
             </div>
           {:else if contacts.length || chatGroups.length}
             <div class="empty-contacts">
@@ -4171,7 +4182,7 @@
         <header><span><strong>{$t('connect.inviteTitle')}</strong><small>{$t('connect.inviteHint')}</small></span><Sparkles size={19} /></header>
         {#if inviteCode && inviteExpiresAt > Date.now()}
           <output class="invite-code" aria-live="polite">{inviteCode}</output>
-          <small class="invite-expiry">{$t('connect.inviteWaiting', { time: new Date(inviteExpiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) })}</small>
+          <small class="invite-expiry">{$t('connect.inviteWaiting', { time: new Date(inviteExpiresAt).toLocaleTimeString($locale, { hour: '2-digit', minute: '2-digit' }) })}</small>
           <div class="contact-share-actions">
             <button class="copy-link" onclick={copyInviteCode}><Copy size={15} /> {$t('connect.inviteCopy')}</button>
             <button class="copy-link" onclick={cancelInvite}><X size={15} /> {$t('connect.inviteCancel')}</button>

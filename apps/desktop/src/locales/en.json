@@ -43,6 +43,8 @@
   "roster.participants": "{count} participants",
   "roster.noResults.title": "No results",
   "roster.noResults.body": "Try searching for a different name.",
+  "roster.noUnread.title": "No unread chats",
+  "roster.noUnread.body": "You're all caught up.",
   "roster.empty.title": "Your list is empty",
   "roster.empty.body": "Add a friend with their QR code or a link.",
   "roster.empty.add": "Add contact",
