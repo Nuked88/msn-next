@@ -61,6 +61,7 @@
     Palette,
     Paperclip,
     Pencil,
+    Delete,
     Keyboard,
     Plus,
     QrCode,
@@ -650,7 +651,7 @@
     const active = typeof document !== 'undefined' ? document.activeElement : null
     if (active instanceof HTMLElement && active !== document.body) active.blur()
   }
-  let messageEditor: HTMLDivElement
+  let messageEditor: HTMLTextAreaElement
   let windowFocused = true
   let notificationMutes = loadNotificationMutes()
   let overlayIcon: Image | undefined
@@ -1876,9 +1877,7 @@
     if (isMobile || appLocked || privacyCover) return
     await tick()
     if (appLocked || privacyCover) return
-    if (messageEditor && messageEditor.getAttribute('contenteditable') === 'true') {
-      messageEditor.focus()
-    }
+    if (messageEditor && !messageEditor.disabled) messageEditor.focus()
   }
 
   function openMobileChat() {
@@ -2137,43 +2136,88 @@
     showToast($t('msg.linkCopied', { target }))
   }
 
-  function draftText(node: Node): string {
-    if (node.nodeType === Node.TEXT_NODE) return node.textContent || ''
-    if (node instanceof HTMLElement && node.dataset.trigger) return node.dataset.trigger
-    if (node instanceof HTMLBRElement) return '\n'
-    return Array.from(node.childNodes).map(draftText).join('')
-  }
-
+  // Campo di scrittura: una textarea semplice. Prima era un contenteditable con
+  // le emoticon come nodi non modificabili, e su Android cancellarle faceva
+  // chiudere la tastiera, il testo non si selezionava bene e comparivano spazi
+  // in più. Ora le emoticon predefinite sono caratteri emoji veri (come su
+  // WhatsApp) e quelle personalizzate la loro scorciatoia testuale, che diventa
+  // immagine nel messaggio inviato.
+  const MAX_DRAFT = 4000
   // Su mobile il pannello emoticon prende il posto della tastiera: finché è
   // aperto il campo non ha il fuoco (altrimenti la tastiera si riapre a ogni
-  // tocco) e il cursore vive in `savedDraftRange` invece che nella selezione.
-  let savedDraftRange: Range | null = null
+  // tocco) e il cursore vive in `savedCaret`.
+  let savedCaret: [number, number] | null = null
   const emojiPanelMode = () => isMobile && emojiOpen
 
-  function draftCaret(): Range {
-    const range = document.createRange()
-    if (emojiPanelMode()) {
-      if (savedDraftRange && messageEditor.contains(savedDraftRange.startContainer)) return savedDraftRange.cloneRange()
-    } else {
-      const selection = window.getSelection()
-      if (selection?.anchorNode && messageEditor.contains(selection.anchorNode)) {
-        range.setStart(selection.anchorNode, selection.anchorOffset)
-        return range
-      }
-    }
-    range.selectNodeContents(messageEditor)
-    range.collapse(false)
-    return range
+  function draftSelection(): [number, number] {
+    const length = messageText.length
+    if (emojiPanelMode() && savedCaret) return [Math.min(savedCaret[0], length), Math.min(savedCaret[1], length)]
+    if (!messageEditor) return [length, length]
+    return [messageEditor.selectionStart ?? length, messageEditor.selectionEnd ?? length]
   }
 
-  function setDraftCaret(range: Range) {
+  function resizeEditor() {
+    if (!messageEditor) return
+    messageEditor.style.height = 'auto'
+    messageEditor.style.height = `${messageEditor.scrollHeight}px`
+  }
+
+  function setDraft(text: string, caret: number) {
+    messageText = text.slice(0, MAX_DRAFT)
+    const at = Math.min(caret, messageText.length)
+    if (!messageEditor) return
+    messageEditor.value = messageText
     if (emojiPanelMode()) {
-      savedDraftRange = range.cloneRange()
+      savedCaret = [at, at]
+    } else if (document.activeElement === messageEditor) {
+      messageEditor.setSelectionRange(at, at)
+    }
+    resizeEditor()
+  }
+
+  function insertAtDraftCaret(text: string) {
+    const [start, end] = draftSelection()
+    if (!emojiPanelMode()) messageEditor?.focus()
+    setDraft(messageText.slice(0, start) + text + messageText.slice(end), start + text.length)
+    if (!emojiPanelMode()) messageEditor?.setSelectionRange(start + text.length, start + text.length)
+  }
+
+  const graphemes = typeof Intl !== 'undefined' && 'Segmenter' in Intl
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : undefined
+
+  // Backspace del pannello emoticon: toglie la selezione o l'ultimo carattere
+  // "visibile" (un'emoji composta come 👍🏽 o ❤️ conta come uno solo).
+  function deleteBeforeDraftCaret() {
+    const [start, end] = draftSelection()
+    if (start !== end) {
+      setDraft(messageText.slice(0, start) + messageText.slice(end), start)
       return
     }
-    const selection = window.getSelection()
-    selection?.removeAllRanges()
-    selection?.addRange(range)
+    if (start === 0) return
+    const before = messageText.slice(0, start)
+    let cut = start - 1
+    if (graphemes) {
+      const segments = [...graphemes.segment(before)]
+      cut = segments.length ? segments[segments.length - 1].index : 0
+    } else if (/[\uDC00-\uDFFF]/.test(before[start - 1])) {
+      cut = start - 2
+    }
+    setDraft(before.slice(0, cut) + messageText.slice(start), cut)
+  }
+
+  let backspaceTimer: ReturnType<typeof setTimeout> | undefined
+  function startPanelBackspace(event: PointerEvent) {
+    event.preventDefault()
+    deleteBeforeDraftCaret()
+    const repeat = (delay: number) => {
+      backspaceTimer = setTimeout(() => { deleteBeforeDraftCaret(); repeat(60) }, delay)
+    }
+    repeat(420)
+  }
+  function stopPanelBackspace() {
+    if (backspaceTimer) clearTimeout(backspaceTimer)
+    backspaceTimer = undefined
   }
 
   function toggleEmojiPicker() {
@@ -2183,110 +2227,79 @@
     }
     if (emojiOpen) {
       // Di nuovo la tastiera, con il cursore dov'era.
-      const range = draftCaret()
+      const [start, end] = draftSelection()
       emojiOpen = false
       messageEditor.focus()
-      setDraftCaret(range)
+      messageEditor.setSelectionRange(start, end)
       return
     }
-    const selection = window.getSelection()
-    savedDraftRange = selection?.anchorNode && messageEditor.contains(selection.anchorNode)
-      ? selection.getRangeAt(0).cloneRange()
+    savedCaret = messageEditor
+      ? [messageEditor.selectionStart ?? messageText.length, messageEditor.selectionEnd ?? messageText.length]
       : null
     blurActiveField()
     emojiOpen = true
   }
 
-  function insertAtDraftCaret(text: string) {
-    if (!emojiPanelMode()) messageEditor.focus()
-    const range = draftCaret()
-    range.collapse(true)
-    const node = document.createTextNode(text)
-    range.insertNode(node)
-    range.setStart(node, text.length)
-    range.collapse(true)
-    setDraftCaret(range)
-  }
-
-  function decorateDraftAtCaret() {
-    const caret = draftCaret()
-    const node = caret.startContainer
-    if (!(node instanceof Text) || !messageEditor.contains(node)) return
-    const offset = caret.startOffset
-    const prefix = node.data.slice(0, offset)
-    const match = [
-      ...customEmoticons.map((item) => ({ trigger: item.trigger, item })),
-      ...emoticons.map((item) => ({ trigger: item.shortcut, item })),
-    ].sort((a, b) => b.trigger.length - a.trigger.length)
-      .find(({ trigger }) => prefix.endsWith(trigger))
+  // Su desktop ":)" scritto a mano diventa subito 🙂 (solo a inizio parola, e
+  // mai cancellando). Su mobile no: cambiare il testo mentre la tastiera
+  // compone la confonde; chi riceve vede comunque l'emoticon.
+  function convertTypedShortcut() {
+    if (isMobile || !messageEditor) return
+    const caret = messageEditor.selectionStart ?? 0
+    if (caret !== messageEditor.selectionEnd) return
+    const before = messageText.slice(0, caret)
+    const match = [...BUILTIN_EMOTICONS]
+      .sort((a, b) => b.shortcut.length - a.shortcut.length)
+      .find((item) => before.endsWith(item.shortcut) && /(^|\s)$/.test(before.slice(0, -item.shortcut.length)))
     if (!match) return
-
-    const token = match.item && 'dataUrl' in match.item
-      ? document.createElement('img')
-      : document.createElement('span')
-    token.dataset.trigger = match.trigger
-    token.className = 'draft-emoticon'
-    token.contentEditable = 'false'
-    if (token instanceof HTMLImageElement && 'dataUrl' in match.item) {
-      token.src = match.item.dataUrl
-      token.alt = match.item.name
-    } else {
-      token.textContent = 'glyph' in match.item ? match.item.glyph : match.trigger
-    }
-    const range = document.createRange()
-    range.setStart(node, offset - match.trigger.length)
-    range.setEnd(node, offset)
-    range.deleteContents()
-    range.insertNode(token)
-    range.setStartAfter(token)
-    range.collapse(true)
-    setDraftCaret(range)
+    const start = caret - match.shortcut.length
+    setDraft(messageText.slice(0, start) + match.glyph + messageText.slice(caret), start + match.glyph.length)
+    messageEditor.setSelectionRange(start + match.glyph.length, start + match.glyph.length)
   }
 
-  // Su Android la tastiera (Gboard & co.) tiene una "composizione" sul testo
-  // vicino al cursore: toccare il DOM mentre si cancella, o togliere il nodo
-  // dove sta il cursore, le fa perdere il campo e la tastiera si chiude.
-  // Quindi: emoticon solo mentre si scrive (non cancellando né durante la
-  // composizione) e svuotamento del campo solo se resta qualcosa da togliere,
-  // rimettendo subito il cursore dentro.
   function syncDraft(event?: Event) {
+    if (!messageEditor) return
+    messageText = messageEditor.value.slice(0, MAX_DRAFT)
+    resizeEditor()
     const inputType = event instanceof InputEvent ? event.inputType : ''
-    const deleting = inputType.startsWith('delete')
-    if (!deleting && !composing && !(event instanceof InputEvent && event.isComposing)) decorateDraftAtCaret()
-    messageText = draftText(messageEditor).slice(0, 4000)
-    if (!messageText.trim()) {
-      messageText = ''
-      // Cancellando si lascia il DOM com'è (al massimo un <br> rimasto): il
-      // segnaposto segue la classe `is-empty`, non :empty.
-      if (!deleting && messageEditor.childNodes.length) {
-        const focused = document.activeElement === messageEditor
-        messageEditor.replaceChildren()
-        if (focused) window.getSelection()?.collapse(messageEditor, 0)
-      }
-    }
+    if (inputType === 'insertText' && !composing && !(event as InputEvent).isComposing) convertTypedShortcut()
   }
 
-  function insertDraftTrigger(trigger: string) {
-    if (!canSend) return
-    insertAtDraftCaret(`${messageText && !messageText.endsWith(' ') ? ' ' : ''}${trigger}`)
-    decorateDraftAtCaret()
-    insertAtDraftCaret(' ')
-    syncDraft()
+  // Ultime emoticon usate, in cima al pannello come su WhatsApp.
+  const RECENT_EMOTICONS_KEY = 'msnnext-recent-emoticons-v1'
+  let recentEmoticonKeys: string[] = (() => {
+    try { return JSON.parse(localStorage.getItem(RECENT_EMOTICONS_KEY) || '[]').filter((key: unknown) => typeof key === 'string').slice(0, 16) }
+    catch { return [] }
+  })()
+  function rememberEmoticon(key: string) {
+    recentEmoticonKeys = [key, ...recentEmoticonKeys.filter((item) => item !== key)].slice(0, 16)
+    try { localStorage.setItem(RECENT_EMOTICONS_KEY, JSON.stringify(recentEmoticonKeys)) } catch { /* storage non disponibile */ }
+  }
+  $: recentEmoticons = recentEmoticonKeys
+    .map((key) => key.startsWith('c:')
+      ? customEmoticons.find((item) => item.assetId === key.slice(2))
+      : BUILTIN_EMOTICONS.find((item) => item.shortcut === key.slice(2)))
+    .filter((item): item is Emoticon | ClientEmoticon => !!item)
+  function insertAnyEmoticon(item: Emoticon | ClientEmoticon) {
+    if ('glyph' in item) insertEmoticon(item)
+    else insertCustomEmoticon(item)
   }
 
   function insertEmoticon(item: Emoticon) {
-    insertDraftTrigger(item.shortcut)
+    if (!canSend) return
+    // Carattere emoji vero, senza spazi intorno: si cancella con un tocco.
+    insertAtDraftCaret(item.glyph)
+    rememberEmoticon(`b:${item.shortcut}`)
   }
 
   function insertCustomEmoticon(item: ClientEmoticon) {
-    insertDraftTrigger(item.trigger)
-  }
-
-  function pasteDraft(event: ClipboardEvent) {
-    event.preventDefault()
-    const remaining = Math.max(0, 4000 - messageText.length)
-    insertAtDraftCaret((event.clipboardData?.getData('text/plain') || '').slice(0, remaining))
-    syncDraft()
+    if (!canSend) return
+    // La scorciatoia deve restare una parola a sé per essere riconosciuta.
+    const [start, end] = draftSelection()
+    const before = messageText.slice(0, start)
+    const after = messageText.slice(end)
+    insertAtDraftCaret(`${before && !/\s$/.test(before) ? ' ' : ''}${item.trigger}${after && !/^\s/.test(after) ? ' ' : ''}`)
+    rememberEmoticon(`c:${item.assetId}`)
   }
 
   async function loadOlderMessages() {
@@ -2391,8 +2404,7 @@
       if (selectedGroupId) await invoke('node_send_group_text', { groupId: selectedGroupId, text })
       else await invoke('node_send_text', { peerId: selectedPeerId, text })
       if (effectsSounds) sounds.messageOut()
-      messageText = ''
-      messageEditor.replaceChildren()
+      setDraft('', 0)
       emojiOpen = false
     } catch (error) {
       showToast(String(error))
@@ -3671,7 +3683,7 @@
       <footer class="composer-wrap">
         {#if emojiOpen}
           <!-- svelte-ignore a11y_no_static_element_interactions -- blocca solo il furto del fuoco al campo -->
-          <div class="emoji-picker" class:emoji-panel={isMobile} onmousedown={(event) => { if ((event.target as HTMLElement).closest('.emoji-grid')) event.preventDefault() }}>
+          <div class="emoji-picker" class:emoji-panel={isMobile} onmousedown={(event) => { if ((event.target as HTMLElement).closest('.emoji-grid, .emoji-panel-keys')) event.preventDefault() }}>
             <header>
               <span><strong>{$t('emoji.title')}</strong><small>{$t('emoji.subtitle')}</small></span>
               <span class="emoji-header-actions">
@@ -3679,6 +3691,18 @@
                 <button aria-label={$t('emoji.close')} onclick={() => emojiOpen = false}><X size={15} /></button>
               </span>
             </header>
+            {#if recentEmoticons.length}
+              <small class="emoji-section-label">{$t('emoji.recent')}</small>
+              <div class="emoji-grid recent-emoji-grid">
+                {#each recentEmoticons as item ('glyph' in item ? `b:${item.shortcut}` : `c:${item.assetId}`)}
+                  {#if 'glyph' in item}
+                    <button aria-label={$t('emoji.insert', { name: item.label })} title={`${item.label} · ${item.shortcut}`} onclick={() => insertAnyEmoticon(item)}><span>{item.glyph}</span><small>{item.shortcut}</small></button>
+                  {:else}
+                    <button aria-label={$t('emoji.insert', { name: item.name })} title={`${item.name} · ${item.trigger}`} onclick={() => insertAnyEmoticon(item)}><img src={item.dataUrl} alt="" /><small>{item.trigger}</small></button>
+                  {/if}
+                {/each}
+              </div>
+            {/if}
             {#if customEmoticons.length}
               <small class="emoji-section-label">{$t('emoji.yours')}</small>
               <div class="emoji-grid custom-emoji-grid">
@@ -3709,6 +3733,13 @@
               {/each}
             </div>
             <p>{$t('emoji.hint')}</p>
+            {#if isMobile}
+              <!-- Come su WhatsApp: si cancella senza riaprire la tastiera. -->
+              <div class="emoji-panel-keys">
+                <button type="button" aria-label={$t('emoji.keyboard')} onclick={toggleEmojiPicker}><Keyboard size={20} /></button>
+                <button type="button" aria-label={$t('lock.delete')} disabled={!messageText} onpointerdown={startPanelBackspace} onpointerup={stopPanelBackspace} onpointerleave={stopPanelBackspace} onpointercancel={stopPanelBackspace} oncontextmenu={(event) => event.preventDefault()}><Delete size={22} /></button>
+              </div>
+            {/if}
           </div>
         {/if}
 
@@ -3722,35 +3753,28 @@
         <form class="composer" onsubmit={(event) => { event.preventDefault(); void sendMessage() }}>
           <div class="composer-field" class:disabled={!canSend}>
             <button type="button" class="composer-tool" class:active={emojiOpen} disabled={!canSend} aria-label={$t('toolbar.emoticon')} title={$t('toolbar.emoticon')} onclick={toggleEmojiPicker}>{#if isMobile && emojiOpen}<Keyboard size={20} />{:else}<Smile size={20} />{/if}</button>
-            <div
+            <textarea
               bind:this={messageEditor}
               class="message-editor"
               class:disabled={!canSend}
-              class:is-empty={!messageText}
-              contenteditable={canSend}
+              rows="1"
+              maxlength={MAX_DRAFT}
+              disabled={!canSend}
               enterkeyhint="send"
-              role="textbox"
-              tabindex={canSend ? 0 : -1}
               aria-label={$t('composer.message')}
-              aria-multiline="true"
-              aria-disabled={!canSend}
-              data-placeholder={!groupCanSend ? $t('composer.cantWrite') : ready ? $t('composer.writeTo', { name: activeGroup?.name || activeContact?.name || '' }) : relayAvailable ? $t('composer.relayHint') : activeGroup ? $t('composer.noParticipants') : activeContact ? $t('composer.contactUnavailable') : $t('composer.chooseConv')}
+              placeholder={!groupCanSend ? $t('composer.cantWrite') : ready ? $t('composer.writeTo', { name: activeGroup?.name || activeContact?.name || '' }) : relayAvailable ? $t('composer.relayHint') : activeGroup ? $t('composer.noParticipants') : activeContact ? $t('composer.contactUnavailable') : $t('composer.chooseConv')}
               oninput={syncDraft}
-              onpaste={pasteDraft}
-              ondrop={(event) => event.preventDefault()}
               onfocus={() => { if (isMobile && emojiOpen) emojiOpen = false }}
               oncompositionstart={() => composing = true}
               oncompositionend={() => { composing = false; syncDraft() }}
               onkeydown={(event) => {
-                if (event.key === 'Enter' && !composing && !event.isComposing) {
+                // Invio spedisce, Maiusc+Invio va a capo (lo fa la textarea).
+                if (event.key === 'Enter' && !event.shiftKey && !composing && !event.isComposing) {
                   event.preventDefault()
-                  if (event.shiftKey) {
-                    insertAtDraftCaret('\n')
-                    syncDraft()
-                  } else void sendMessage()
+                  void sendMessage()
                 }
               }}
-            ></div>
+            ></textarea>
             <button type="button" class="composer-tool nudge-tool" disabled={!ready || !!activeGroup} aria-label={$t('composer.nudge')} title={$t('composer.nudge')} onclick={sendNudge}><Zap size={19} /></button>
             <button type="button" class="composer-tool" disabled={!canSend || fileSending} aria-label={$t('composer.sendFile')} title={$t('composer.sendFile')} onclick={chooseFile}><Paperclip size={19} /></button>
           </div>

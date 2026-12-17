@@ -142,6 +142,8 @@
   "emoji.subtitle": "Scegli oppure digita la scorciatoia",
   "emoji.create": "Crea",
   "emoji.close": "Chiudi emoticon",
+  "emoji.recent": "Recenti",
+  "emoji.keyboard": "Tastiera",
   "emoji.yours": "Le tue emoticon",
   "emoji.insert": "Inserisci {name}",
   "emoji.edit": "Modifica {name}",

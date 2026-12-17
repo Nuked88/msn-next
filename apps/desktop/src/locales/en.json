@@ -142,6 +142,8 @@
   "emoji.subtitle": "Choose or type the shortcut",
   "emoji.create": "Create",
   "emoji.close": "Close emoticons",
+  "emoji.recent": "Recent",
+  "emoji.keyboard": "Keyboard",
   "emoji.yours": "Your emoticons",
   "emoji.insert": "Insert {name}",
   "emoji.edit": "Edit {name}",

@@ -1616,3 +1616,38 @@
 }
 .message-line:not(.mine) .bubble .md-link { color: var(--blue-strong); }
 .bubble del { opacity: 0.75; }
+
+/* Campo di scrittura (textarea) e pannello emoticon stile WhatsApp. */
+.message-editor { width: 100%; overflow-y: auto; }
+.recent-emoji-grid img,
+.emoji-grid button img { width: 30px; height: 30px; object-fit: contain; }
+@media (max-width: 720px) {
+  .emoji-panel .emoji-grid:not(.custom-emoji-grid) button small { display: none; }
+  .emoji-panel .emoji-grid button { height: 46px; }
+  .emoji-panel-keys {
+    position: sticky;
+    bottom: calc(-1 * var(--safe-bottom));
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 12px calc(6px + var(--safe-bottom));
+    border-top: 1px solid var(--line-soft);
+    background: var(--surface-raised);
+  }
+  .emoji-panel { padding-bottom: 0 !important; }
+  .emoji-panel-keys button {
+    width: 56px;
+    height: 40px;
+    display: grid;
+    place-items: center;
+    border: 0;
+    border-radius: 12px;
+    color: var(--text-strong);
+    background: var(--surface-sunken);
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .emoji-panel-keys button:active { background: var(--blue-soft); }
+  .emoji-panel-keys button:disabled { opacity: 0.4; }
+}
