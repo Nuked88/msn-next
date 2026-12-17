@@ -61,7 +61,20 @@ fn decode_still(bytes: &[u8], max_side: u32) -> Result<DynamicImage, Box<dyn Err
         _ => return Err("formato immagine non supportato".into()),
     }
     reader.limits(limits(max_side));
-    Ok(reader.decode()?)
+    decode_upright(reader)
+}
+
+/// Decodifica applicando l'orientamento EXIF: le foto dei telefoni sono
+/// spesso salvate "di lato" con un tag che dice come ruotarle, e senza questo
+/// una foto verticale (9:16) diventa orizzontale (16:9).
+pub fn decode_upright<R: std::io::BufRead + std::io::Seek>(
+    reader: ImageReader<R>,
+) -> Result<DynamicImage, Box<dyn Error>> {
+    let mut decoder = reader.into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    Ok(image)
 }
 
 fn encode_png(image: &DynamicImage) -> Result<(Vec<u8>, u32, u32), Box<dyn Error>> {
@@ -215,7 +228,7 @@ pub fn reencode_view(bytes: &[u8]) -> Result<(&'static str, Vec<u8>), Box<dyn Er
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(512 * 1024 * 1024);
     reader.limits(limits);
-    let image = reader.decode()?;
+    let image = decode_upright(reader)?;
     let image = if image.width() > VIEW_SIDE || image.height() > VIEW_SIDE {
         image.thumbnail(VIEW_SIDE, VIEW_SIDE)
     } else {

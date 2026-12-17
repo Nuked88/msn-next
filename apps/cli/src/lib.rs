@@ -7781,7 +7781,7 @@ fn thumbnail_data_url(bytes: &[u8]) -> Result<String, Box<dyn Error>> {
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
-    let image = reader.decode()?.thumbnail(THUMBNAIL_SIDE, THUMBNAIL_SIDE);
+    let image = images::decode_upright(reader)?.thumbnail(THUMBNAIL_SIDE, THUMBNAIL_SIDE);
     let mut png = std::io::Cursor::new(Vec::new());
     image.write_to(&mut png, image::ImageFormat::Png)?;
     Ok(format!(
@@ -14750,6 +14750,37 @@ mod tests {
             original.len()
         );
         assert!(thumbnail_data_url(b"non un'immagine").is_err());
+    }
+
+    /// Una foto verticale del telefono è salvata 16:9 con il tag EXIF
+    /// "ruota di 90°": l'anteprima deve uscire 9:16.
+    #[test]
+    fn inline_preview_follows_exif_orientation() {
+        let stored =
+            image::RgbImage::from_fn(1600, 900, |x, _| image::Rgb([(x % 256) as u8, 40, 90]));
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(stored)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = jpeg.into_inner();
+        // APP1 Exif, TIFF big-endian, un solo campo: Orientation (0x0112) = 6.
+        let mut tiff = b"MM\x00\x2a\x00\x00\x00\x08\x00\x01".to_vec();
+        tiff.extend_from_slice(&[0x01, 0x12, 0x00, 0x03, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0]);
+        let mut app1 = b"Exif\x00\x00".to_vec();
+        app1.extend_from_slice(&tiff);
+        let mut photo = jpeg[..2].to_vec();
+        photo.extend_from_slice(&[0xFF, 0xE1]);
+        photo.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        photo.extend_from_slice(&app1);
+        photo.extend_from_slice(&jpeg[2..]);
+
+        let data_url = thumbnail_data_url(&photo).unwrap();
+        let encoded = data_url.strip_prefix("data:image/png;base64,").unwrap();
+        let thumbnail = image::load_from_memory(&BASE64.decode(encoded).unwrap()).unwrap();
+        assert_eq!((thumbnail.width(), thumbnail.height()), (360, 640));
+        let (_, viewed) = images::reencode_view(&photo).unwrap();
+        let viewed = image::load_from_memory(&viewed).unwrap();
+        assert_eq!((viewed.width(), viewed.height()), (900, 1600));
     }
 
     /// Audit M13: i messaggi in coda per un contatto offline sopravvivono al

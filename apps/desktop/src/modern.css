@@ -299,9 +299,16 @@
 }
 
 .bubble .file-line.has-preview > img {
-  width: 100%;
+  /* Proporzioni vere dell'immagine: niente ritaglio né stiramento. Le
+     verticali restano strette e alte, le orizzontali larghe e basse. */
+  display: block;
+  width: auto;
   height: auto;
-  max-height: 280px;
+  max-width: min(280px, 64vw);
+  max-height: min(320px, 46vh);
+  min-width: 72px;
+  min-height: 72px;
+  object-fit: cover;
   border-radius: 13px;
 }
 
@@ -884,6 +891,7 @@
 .bubble .file-line b { font-size: 0.65625rem; }
 .bubble .file-line small { font-size: 0.59375rem; }
 .message-line.file-message .bubble:has(.file-line.has-preview) { width: auto; max-width: min(300px, 84%); }
+.bubble .file-line.has-preview { width: fit-content; min-height: 0; }
 
 /* =====================================================================
    Struttura (dic 2026, giro UX): barra di navigazione Chat / Contatti /
