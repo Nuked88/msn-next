@@ -10,10 +10,6 @@ on:
         description: Solo APK Android (lo aggiunge alla release esistente, senza ricrearla)
         type: boolean
         default: false
-      hosted_mac:
-        description: macOS sui runner di GitHub invece che sul Mac di Manuel (runner self-hosted "msnnext-mac")
-        type: boolean
-        default: false
 
 # Un nuovo avvio sullo stesso branch annulla quello vecchio.
 concurrency:
@@ -94,14 +90,10 @@ jobs:
             files: |
               target/release/bundle/deb/*.deb
               target/release/bundle/appimage/*.AppImage
-          - name: macOS Universal
-            # I runner macOS di GitHub restavano in coda senza partire: di
-            # default si usa il Mac di Manuel registrato come runner.
-            os: ${{ inputs.hosted_mac && 'macos-latest' || 'msnnext-mac' }}
-            artifact: macos-universal
-            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
-            bundles: --target universal-apple-darwin --bundles app,dmg
-            files: target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          # macOS tolto per ora (Manuel, 17 dic 2026): rallentava ogni release.
+          # Per rimetterlo, ripristina la voce "macOS Universal" (os
+          # msnnext-mac, target universal-apple-darwin, bundles app,dmg) dalla
+          # cronologia di questo file; publish aggiunge le voci darwin da sé.
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -191,9 +183,6 @@ jobs:
           - os: ubuntu-22.04-arm
             artifact: linux-arm64
             rust-targets: ''
-          - os: macos-latest
-            artifact: macos-universal
-            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     continue-on-error: true
@@ -444,18 +433,18 @@ jobs:
           exe = entry(f"msnnext_{version}_x64-setup.exe")
           appimage = entry(f"msnnext_{version}_amd64.AppImage")
           deb = entry(f"msnnext_{version}_amd64.deb")
-          mac = entry("msnnext_universal.app.tar.gz")
           platforms = {
               "windows-x86_64": exe,
               "windows-x86_64-nsis": exe,
               "linux-x86_64": appimage,
               "linux-x86_64-appimage": appimage,
               "linux-x86_64-deb": deb,
-              "darwin-aarch64": mac,
-              "darwin-x86_64": mac,
-              "darwin-aarch64-app": mac,
-              "darwin-x86_64-app": mac,
           }
+          # macOS: per ora fuori dalla build, le voci ci sono solo se c'è il bundle.
+          if "msnnext_universal.app.tar.gz.sig" in assets:
+              mac = entry("msnnext_universal.app.tar.gz")
+              for target in ("darwin-aarch64", "darwin-x86_64", "darwin-aarch64-app", "darwin-x86_64-app"):
+                  platforms[target] = mac
           # Linux ARM64: job opzionale, le voci ci sono solo se è andato a buon fine.
           arm_appimage = f"msnnext_{version}_aarch64.AppImage"
           arm_deb = f"msnnext_{version}_arm64.deb"
