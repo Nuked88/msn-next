@@ -2132,6 +2132,19 @@ pub fn run() {
         });
 }
 
+/// Opens an image and applies its EXIF orientation (phone photos are often
+/// stored sideways with a tag saying how to rotate them).
+fn read_upright_image(path: &std::path::Path) -> image::ImageResult<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut image = image::DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    Ok(image)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2305,17 +2318,4 @@ mod tests {
         let path: FilePath = "/home/user/qr.png".parse().unwrap();
         assert!(matches!(path, FilePath::Path(_)));
     }
-}
-
-/// Opens an image and applies its EXIF orientation (phone photos are often
-/// stored sideways with a tag saying how to rotate them).
-fn read_upright_image(path: &std::path::Path) -> image::ImageResult<image::DynamicImage> {
-    use image::ImageDecoder;
-    let mut decoder = image::ImageReader::open(path)?
-        .with_guessed_format()?
-        .into_decoder()?;
-    let orientation = decoder.orientation()?;
-    let mut image = image::DynamicImage::from_decoder(decoder)?;
-    image.apply_orientation(orientation);
-    Ok(image)
 }
