@@ -1011,7 +1011,60 @@
 .pane-action:hover { color: var(--text-strong); background: var(--surface-sunken); }
 .pane-action.accent { color: var(--blue-strong); background: color-mix(in srgb, var(--blue) 12%, transparent); }
 .pane-action.accent:hover { color: var(--on-accent); background: var(--accent-grad); }
-.roster-update { display: grid !important; color: var(--green) !important; }
+.roster-update {
+  position: relative;
+  display: grid !important;
+  color: var(--green) !important;
+  background: color-mix(in srgb, var(--green) 13%, transparent) !important;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 0.15s ease, background 0.2s ease;
+}
+.roster-update > * { grid-area: 1 / 1; }
+.roster-update:not(:disabled):active { transform: scale(0.9); }
+@media (hover: hover) {
+  .roster-update:not(:disabled):hover { background: color-mix(in srgb, var(--green) 22%, transparent) !important; }
+}
+/* Disponibile: la freccia "rimbalza" piano per farsi notare. */
+.roster-update:not(.busy) .update-arrow { display: grid; animation: update-nudge 2.4s ease-in-out infinite; }
+/* In corso: anello di avanzamento attorno al pulsante. */
+.roster-update.busy { cursor: progress !important; opacity: 1; }
+.update-ring { width: 100%; height: 100%; transform: rotate(-90deg); overflow: visible; }
+.update-ring circle { fill: none; stroke-width: 3; }
+.update-ring-track { stroke: color-mix(in srgb, var(--green) 22%, transparent); }
+.update-ring-bar {
+  stroke: var(--green);
+  stroke-linecap: round;
+  stroke-dasharray: 100;
+  transition: stroke-dashoffset 0.35s ease;
+}
+.roster-update.busy:not(.determinate) .update-ring { animation: update-spin 0.9s linear infinite; }
+.roster-update.busy .update-arrow { display: grid; animation: update-drop 1.1s ease-in-out infinite; }
+.update-percent {
+  display: grid;
+  place-items: center;
+  font-size: 0.6875rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.03em;
+  line-height: 1;
+}
+.update-percent small { font-size: 0.5rem; font-weight: 750; }
+.update-percent { grid-auto-flow: column; align-items: baseline; }
+@keyframes update-spin { to { transform: rotate(270deg); } }
+@keyframes update-nudge {
+  0%, 70%, 100% { transform: translateY(0); }
+  80% { transform: translateY(-3px); }
+  90% { transform: translateY(1px); }
+}
+@keyframes update-drop {
+  0% { transform: translateY(-4px); opacity: 0; }
+  35%, 65% { transform: translateY(0); opacity: 1; }
+  100% { transform: translateY(4px); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .roster-update .update-arrow { animation: none !important; }
+  .roster-update.busy:not(.determinate) .update-ring { animation-duration: 2.4s; }
+}
 
 .new-chat-menu { top: 52px; right: 12px; left: auto; }
 

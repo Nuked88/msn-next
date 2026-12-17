@@ -3398,7 +3398,32 @@
         </button>
         <h1>{view === 'contacts' ? $t('nav.contacts') : $t('nav.chats')}</h1>
         {#if updateCandidate}
-          <button class="roster-update pane-action" aria-label={$t('update.install', { version: updateCandidate.version })} title={$t('update.install', { version: updateCandidate.version })} disabled={updateStatus === 'downloading' || updateStatus === 'installing'} onclick={installUpdate}><Download size={18} /></button>
+          {@const updateBusy = updateStatus === 'downloading' || updateStatus === 'installing'}
+          {@const updateLabel = updateBusy ? (updateStatus === 'installing' ? $t('update.restarting') : $t('settings.updates.progress', { percent: updateProgress })) : $t('update.install', { version: updateCandidate.version })}
+          <button
+            class="roster-update pane-action"
+            class:busy={updateBusy}
+            class:determinate={updateStatus === 'downloading' && updateProgress > 0}
+            aria-label={updateLabel}
+            aria-busy={updateBusy || undefined}
+            title={updateLabel}
+            disabled={updateBusy}
+            onclick={installUpdate}
+          >
+            {#if updateBusy}
+              <svg class="update-ring" viewBox="0 0 40 40" aria-hidden="true">
+                <circle class="update-ring-track" cx="20" cy="20" r="17" />
+                <circle class="update-ring-bar" cx="20" cy="20" r="17" pathLength="100" style={`stroke-dashoffset: ${updateStatus === 'downloading' && updateProgress > 0 ? 100 - updateProgress : 72}`} />
+              </svg>
+              {#if updateStatus === 'downloading' && updateProgress > 0}
+                <span class="update-percent">{updateProgress}<small>%</small></span>
+              {:else}
+                <span class="update-arrow"><Download size={16} /></span>
+              {/if}
+            {:else}
+              <span class="update-arrow"><Download size={18} /></span>
+            {/if}
+          </button>
         {/if}
         {#if view === 'contacts'}
           <button class="pane-action" aria-label={$t('roster.footer.newGroup')} title={$t('roster.footer.newGroup')} onclick={openGroupCreation}><UsersRound size={18} /></button>
