@@ -969,7 +969,7 @@ fn validate_outgoing_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_send_text(
     state: State<'_, NodeState>,
     peer_id: String,
@@ -985,7 +985,7 @@ fn node_send_text(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_send_nudge(state: State<'_, NodeState>, peer_id: String) -> Result<(), String> {
     send_command(
         &state,
@@ -995,7 +995,7 @@ fn node_send_nudge(state: State<'_, NodeState>, peer_id: String) -> Result<(), S
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_set_notification_mute(
     state: State<'_, NodeState>,
     conversation: String,
@@ -1021,7 +1021,7 @@ fn node_set_notification_mute(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_send_file(
     state: State<'_, NodeState>,
     approved: State<'_, ApprovedPaths>,
@@ -1037,7 +1037,7 @@ fn node_send_file(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_cancel_file_transfers(
     state: State<'_, NodeState>,
     conversation: Option<String>,
@@ -1045,17 +1045,17 @@ fn node_cancel_file_transfers(
     send_command(&state, ClientCommand::CancelFileTransfers { conversation })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_accept_attachment(state: State<'_, NodeState>, offer_id: u64) -> Result<(), String> {
     send_command(&state, ClientCommand::AcceptAttachment { offer_id })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_reject_attachment(state: State<'_, NodeState>, offer_id: u64) -> Result<(), String> {
     send_command(&state, ClientCommand::RejectAttachment { offer_id })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_create_emoticon(
     state: State<'_, NodeState>,
     approved: State<'_, ApprovedPaths>,
@@ -1071,7 +1071,7 @@ fn node_create_emoticon(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_save_emoticon(
     state: State<'_, NodeState>,
     asset_id: String,
@@ -1080,7 +1080,7 @@ fn node_save_emoticon(
     send_command(&state, ClientCommand::SaveEmoticon { asset_id, trigger })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_update_emoticon(
     state: State<'_, NodeState>,
     asset_id: String,
@@ -1089,12 +1089,12 @@ fn node_update_emoticon(
     send_command(&state, ClientCommand::UpdateEmoticon { asset_id, trigger })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_delete_emoticon(state: State<'_, NodeState>, asset_id: String) -> Result<(), String> {
     send_command(&state, ClientCommand::DeleteEmoticon { asset_id })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_rename_contact(
     state: State<'_, NodeState>,
     peer_id: String,
@@ -1109,7 +1109,7 @@ fn node_rename_contact(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_delete_contact(state: State<'_, NodeState>, peer_id: String) -> Result<(), String> {
     send_command(
         &state,
@@ -1119,7 +1119,7 @@ fn node_delete_contact(state: State<'_, NodeState>, peer_id: String) -> Result<(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_accept_contact_request(state: State<'_, NodeState>, peer_id: String) -> Result<(), String> {
     send_command(
         &state,
@@ -1129,7 +1129,7 @@ fn node_accept_contact_request(state: State<'_, NodeState>, peer_id: String) -> 
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_reject_contact_request(state: State<'_, NodeState>, peer_id: String) -> Result<(), String> {
     send_command(
         &state,
@@ -1139,17 +1139,17 @@ fn node_reject_contact_request(state: State<'_, NodeState>, peer_id: String) -> 
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_request_pending_contact_requests(state: State<'_, NodeState>) -> Result<(), String> {
     send_command(&state, ClientCommand::RequestPendingContactRequests)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_delete_message_for_me(state: State<'_, NodeState>, event_id: String) -> Result<(), String> {
     send_command(&state, ClientCommand::DeleteMessageForMe { event_id })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_delete_message_for_everyone(
     state: State<'_, NodeState>,
     peer_id: String,
@@ -1164,7 +1164,7 @@ fn node_delete_message_for_everyone(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_set_auto_accept_extensions(
     state: State<'_, NodeState>,
     extensions: Vec<String>,
@@ -1175,12 +1175,12 @@ fn node_set_auto_accept_extensions(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_set_presence_status(state: State<'_, NodeState>, status: String) -> Result<(), String> {
     send_command(&state, ClientCommand::SetPresenceStatus { status })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_clear_conversation(state: State<'_, NodeState>, peer_id: String) -> Result<(), String> {
     send_command(
         &state,
@@ -1190,7 +1190,7 @@ fn node_clear_conversation(state: State<'_, NodeState>, peer_id: String) -> Resu
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_load_older_messages(
     state: State<'_, NodeState>,
     peer_id: String,
@@ -1205,7 +1205,7 @@ fn node_load_older_messages(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_load_older_group_messages(
     state: State<'_, NodeState>,
     group_id: String,
@@ -1220,7 +1220,7 @@ fn node_load_older_group_messages(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_create_chat_group(
     state: State<'_, NodeState>,
     name: String,
@@ -1233,7 +1233,7 @@ fn node_create_chat_group(
     send_command(&state, ClientCommand::CreateChatGroup { name, members })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_moderate_group(
     state: State<'_, NodeState>,
     group_id: String,
@@ -1263,7 +1263,7 @@ fn node_moderate_group(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_update_group(
     state: State<'_, NodeState>,
     group_id: String,
@@ -1287,12 +1287,12 @@ fn node_update_group(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_leave_group(state: State<'_, NodeState>, group_id: String) -> Result<(), String> {
     send_command(&state, ClientCommand::LeaveGroup { group_id })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_send_group_text(
     state: State<'_, NodeState>,
     group_id: String,
@@ -1302,7 +1302,7 @@ fn node_send_group_text(
     send_command(&state, ClientCommand::SendGroupText { group_id, text })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_send_group_file(
     state: State<'_, NodeState>,
     approved: State<'_, ApprovedPaths>,
@@ -1318,7 +1318,7 @@ fn node_send_group_file(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_clear_group_conversation(
     state: State<'_, NodeState>,
     group_id: String,
@@ -1326,12 +1326,12 @@ fn node_clear_group_conversation(
     send_command(&state, ClientCommand::ClearGroupConversation { group_id })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_delete_chat_group(state: State<'_, NodeState>, group_id: String) -> Result<(), String> {
     send_command(&state, ClientCommand::DeleteChatGroup { group_id })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_read_attachment(
     state: State<'_, NodeState>,
     id: String,
@@ -1348,7 +1348,7 @@ fn node_read_attachment(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_export_attachment(
     state: State<'_, NodeState>,
     approved: State<'_, ApprovedPaths>,
@@ -1359,37 +1359,37 @@ fn node_export_attachment(
     send_command(&state, ClientCommand::ExportAttachment { id, path })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_import_contact(state: State<'_, NodeState>, link: String) -> Result<(), String> {
     send_command(&state, ClientCommand::ImportContactLink { link })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_request_contact_link(state: State<'_, NodeState>) -> Result<(), String> {
     send_command(&state, ClientCommand::RequestContactLink)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_create_invite(state: State<'_, NodeState>) -> Result<(), String> {
     send_command(&state, ClientCommand::CreateInvite)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_cancel_invite(state: State<'_, NodeState>) -> Result<(), String> {
     send_command(&state, ClientCommand::CancelInvite)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_join_invite(state: State<'_, NodeState>, code: String) -> Result<(), String> {
     send_command(&state, ClientCommand::JoinInvite { code })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_request_device_link(state: State<'_, NodeState>) -> Result<(), String> {
     send_command(&state, ClientCommand::RequestDeviceLink)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_revoke_device(
     state: State<'_, NodeState>,
     peer_id: String,
@@ -1404,22 +1404,22 @@ fn node_revoke_device(
     )
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_create_recovery_code(state: State<'_, NodeState>) -> Result<(), String> {
     send_command(&state, ClientCommand::CreateRecoveryCode)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_recover_account(state: State<'_, NodeState>, code: String) -> Result<(), String> {
     send_command(&state, ClientCommand::RecoverAccount { code })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_request_account_security(state: State<'_, NodeState>) -> Result<(), String> {
     send_command(&state, ClientCommand::RequestAccountSecurity)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn device_link_preview(link: String) -> Result<msnnext_core::DeviceLinkPreview, String> {
     msnnext_core::preview_device_link(&link)
 }
@@ -1428,7 +1428,7 @@ fn device_link_preview(link: String) -> Result<msnnext_core::DeviceLinkPreview, 
 /// chat, file ricevuti, emoticon e profilo. Al prossimo avvio si riparte dal
 /// setup. Quello che non è su un altro dispositivo collegato o in un backup va
 /// perso: l'interfaccia lo dice prima di chiamarlo.
-#[tauri::command]
+#[tauri::command(async)]
 fn account_logout(app: AppHandle, state: State<'_, NodeState>) -> Result<(), String> {
     node_stop(state)?;
     let data_dir = app
@@ -1508,19 +1508,19 @@ fn delete_identity_secret(_data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_import_device_link(state: State<'_, NodeState>, link: String) -> Result<(), String> {
     send_command(&state, ClientCommand::ImportDeviceLink { link })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn scan_contact_qr(approved: State<'_, ApprovedPaths>, path: String) -> Result<String, String> {
     let bytes = std::fs::read(approved.check(&path)?)
         .map_err(|error| format!("image could not be read: {error}"))?;
     decode_qr_image(&bytes)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_contact_qr(
     app: AppHandle,
     approved: State<'_, ApprovedPaths>,
@@ -1549,7 +1549,7 @@ fn contact_qr_png(data_url: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn profile_load(app: AppHandle) -> Result<Option<ProfileView>, String> {
     let data_dir = app
         .path()
@@ -1564,7 +1564,7 @@ fn profile_load(app: AppHandle) -> Result<Option<ProfileView>, String> {
     profile_view(&data_dir, profile).map(Some)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 #[allow(clippy::too_many_arguments)] // Tauri espone questi campi come argomenti nominati alla WebView.
 fn profile_save(
     app: AppHandle,
@@ -1686,7 +1686,7 @@ fn profile_save(
     profile_view(&data_dir, profile)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn account_backup_export(
     app: AppHandle,
     state: State<'_, NodeState>,
@@ -1713,7 +1713,7 @@ fn account_backup_export(
     picked_files::finish_save(&app, &path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn account_backup_import(
     app: AppHandle,
     state: State<'_, NodeState>,
@@ -1802,7 +1802,7 @@ fn account_backup_import(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_status(state: State<'_, NodeState>) -> Result<bool, String> {
     let mut command_slot = state
         .commands
@@ -1817,7 +1817,7 @@ fn node_status(state: State<'_, NodeState>) -> Result<bool, String> {
     Ok(running)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn node_stop(state: State<'_, NodeState>) -> Result<(), String> {
     let commands = state
         .commands
@@ -1854,7 +1854,7 @@ fn start_minimized_pref(app: &AppHandle) -> bool {
 }
 
 #[cfg(desktop)]
-#[tauri::command]
+#[tauri::command(async)]
 fn autostart_get(app: AppHandle) -> Result<bool, String> {
     use tauri_plugin_autostart::ManagerExt;
     app.autolaunch()
@@ -1863,7 +1863,7 @@ fn autostart_get(app: AppHandle) -> Result<bool, String> {
 }
 
 #[cfg(desktop)]
-#[tauri::command]
+#[tauri::command(async)]
 fn autostart_set(app: AppHandle, enabled: bool) -> Result<(), String> {
     use tauri_plugin_autostart::ManagerExt;
     let manager = app.autolaunch();
@@ -1876,13 +1876,13 @@ fn autostart_set(app: AppHandle, enabled: bool) -> Result<(), String> {
 }
 
 #[cfg(not(desktop))]
-#[tauri::command]
+#[tauri::command(async)]
 fn autostart_get(_app: AppHandle) -> Result<bool, String> {
     Ok(false)
 }
 
 #[cfg(not(desktop))]
-#[tauri::command]
+#[tauri::command(async)]
 fn autostart_set(_app: AppHandle, _enabled: bool) -> Result<(), String> {
     Ok(())
 }
@@ -2017,6 +2017,12 @@ pub fn run() {
             }
         });
 
+    // Every command is async (or `#[tauri::command(async)]`): on Android a sync
+    // command runs on the event-loop thread and answers through eval_script,
+    // which waits on wry's bounded channel to the UI thread. A burst of events
+    // at launch filled that channel and the app hung on a black screen with
+    // "MSNNext non risponde" (tauri-apps/tauri#16169). Keep new commands off
+    // the event-loop thread too.
     builder
         .invoke_handler(tauri::generate_handler![
             dialog_open,

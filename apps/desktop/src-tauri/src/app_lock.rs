@@ -340,7 +340,7 @@ pub async fn app_lock_status(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn app_lock_lock(app: AppHandle, lock: State<'_, AppLockState>) -> Result<bool, String> {
     let enabled = read_config(&data_dir(&app)?)?.pin.is_some();
     if enabled {
