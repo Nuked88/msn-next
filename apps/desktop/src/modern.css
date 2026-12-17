@@ -1621,6 +1621,10 @@
 
 /* Campo di scrittura (textarea) e pannello emoticon stile WhatsApp. */
 .message-editor { width: 100%; overflow-y: auto; }
+/* Il fuoco lo mostra già il bordo di .composer-field: niente anello
+   generico delle textarea (su Android si vedeva come bordo rossastro). */
+.message-editor:focus,
+.message-editor:focus-visible { outline: none; border: 0; box-shadow: none; }
 .recent-emoji-grid img,
 .emoji-grid button img { width: 30px; height: 30px; object-fit: contain; }
 @media (max-width: 720px) {
