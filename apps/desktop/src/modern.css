@@ -1888,3 +1888,7 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+
+/* Pulsanti delle impostazioni fuori dai riquadri (Aggiornamenti, Dispositivi):
+   il margine in alto era azzerato e "Controlla ora" toccava la linea sopra. */
+.settings-panel > .settings-action-row { margin-top: 16px; }
