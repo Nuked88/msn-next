@@ -1264,6 +1264,35 @@ fn node_moderate_group(
 }
 
 #[tauri::command]
+fn node_update_group(
+    state: State<'_, NodeState>,
+    group_id: String,
+    name: Option<String>,
+    add: Vec<String>,
+    remove: Vec<String>,
+) -> Result<(), String> {
+    let parse = |ids: Vec<String>| {
+        ids.iter()
+            .map(|id| parse_peer(id))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    send_command(
+        &state,
+        ClientCommand::UpdateGroup {
+            group_id,
+            name,
+            add: parse(add)?,
+            remove: parse(remove)?,
+        },
+    )
+}
+
+#[tauri::command]
+fn node_leave_group(state: State<'_, NodeState>, group_id: String) -> Result<(), String> {
+    send_command(&state, ClientCommand::LeaveGroup { group_id })
+}
+
+#[tauri::command]
 fn node_send_group_text(
     state: State<'_, NodeState>,
     group_id: String,
@@ -2020,6 +2049,8 @@ pub fn run() {
             node_load_older_group_messages,
             node_create_chat_group,
             node_moderate_group,
+            node_update_group,
+            node_leave_group,
             node_send_group_text,
             node_send_group_file,
             node_clear_group_conversation,

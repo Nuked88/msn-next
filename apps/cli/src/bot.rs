@@ -223,7 +223,7 @@ fn translate(command: BotCommand, data: &Path) -> Result<ClientCommand, String> 
         BotCommand::CreateEmoticon { path, trigger } => {
             ClientCommand::CreateEmoticon { path, trigger }
         }
-        BotCommand::LeaveGroup { group_id } => ClientCommand::DeleteChatGroup { group_id },
+        BotCommand::LeaveGroup { group_id } => ClientCommand::LeaveGroup { group_id },
         BotCommand::Shutdown => ClientCommand::Shutdown,
     })
 }

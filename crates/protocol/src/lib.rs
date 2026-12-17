@@ -41,6 +41,26 @@ pub enum ChatEvent {
     /// Immagine del profilo, inviata solo a chi l'ha chiesta. Chi la riceve
     /// non usa mai questi byte così come sono: li decodifica e li ricodifica.
     Avatar(AvatarUpdate),
+    /// Messaggio di gruppo inoltrato dal proprietario a chi non è contatto
+    /// diretto del mittente. Accettato solo se arriva dal proprietario.
+    GroupRelay(GroupRelayMessage),
+    /// Un partecipante lascia il gruppo: va al proprietario, che pubblica la
+    /// nuova definizione.
+    GroupLeave(GroupLeave),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupRelayMessage {
+    /// Peer id del partecipante che ha scritto il messaggio.
+    pub origin: String,
+    pub message: GroupTextMessage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupLeave {
+    pub group_id: [u8; 16],
+    /// Id casuale: rende l'evento persistente nella coda di uscita.
+    pub id: [u8; 16],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +101,14 @@ pub struct GroupDefinition {
     #[serde(default)]
     pub bans: Vec<GroupBan>,
     pub revision: u64,
+    /// Nomi visualizzati dei partecipanti (peer id, nome) scelti dal
+    /// proprietario: servono per chi non ha quei partecipanti in rubrica.
+    #[serde(default)]
+    pub member_names: Vec<(String, String)>,
+    /// Partecipanti usciti di loro volontà con questa revisione (gli altri
+    /// tolti dalla lista sono stati rimossi dal proprietario).
+    #[serde(default)]
+    pub departed: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

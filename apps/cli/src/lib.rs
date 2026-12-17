@@ -49,8 +49,8 @@ use msnnext_protocol::{
     resolve_emoticons, validate_text_message, validate_triggers, AccountProof, AttachmentCancel,
     AttachmentManifest, AvatarRequest, AvatarUpdate, ChatEvent, DeleteRequest, Emoticon,
     EmoticonOffer, EmoticonSpan, Envelope, GroupAttachmentOffer, GroupBan, GroupDefinition,
-    GroupTextMessage, Mime, Nudge, NudgeRateLimit, PresenceUpdate, ProtocolResponse,
-    RevocationList, TextMessage, Trigger, PROTOCOL_VERSION,
+    GroupLeave, GroupRelayMessage, GroupTextMessage, Mime, Nudge, NudgeRateLimit, PresenceUpdate,
+    ProtocolResponse, RevocationList, TextMessage, Trigger, PROTOCOL_VERSION,
 };
 use root::RootIdentity;
 use serde::Serialize;
@@ -187,6 +187,19 @@ pub enum ClientCommand {
     DeleteChatGroup {
         group_id: String,
     },
+    /// Rinomina (proprietario o amministratori), aggiunge o toglie
+    /// partecipanti (solo il proprietario).
+    UpdateGroup {
+        group_id: String,
+        name: Option<String>,
+        add: Vec<PeerId>,
+        remove: Vec<PeerId>,
+    },
+    /// Esce dal gruppo. Se esce il proprietario, il gruppo passa al primo
+    /// amministratore (o al primo partecipante).
+    LeaveGroup {
+        group_id: String,
+    },
     ReadAttachment {
         id: String,
         mime: String,
@@ -320,6 +333,8 @@ impl ClientCommand {
             | Self::ClearGroupConversation { .. }
             | Self::LoadOlderGroupMessages { .. }
             | Self::DeleteChatGroup { .. }
+            | Self::UpdateGroup { .. }
+            | Self::LeaveGroup { .. }
             | Self::ReadAttachment { .. }
             | Self::ExportAttachment { .. }
             | Self::CancelFileTransfers { .. }
@@ -353,6 +368,7 @@ pub enum GroupModeration {
     Unban,
 }
 
+const NOT_IN_GROUP: &str = "non fai più parte di questo gruppo";
 const PAIRING_WITH_CONTACT: &str =
     "questo codice appartiene a un tuo contatto: è un altro account e non si può collegare";
 const PAIRING_WITHOUT_RECOVERY_CODE: &str =
@@ -482,6 +498,8 @@ pub struct ClientGroupChat {
     pub admins: Vec<String>,
     pub silenced: Vec<String>,
     pub bans: Vec<ClientGroupBan>,
+    /// Nomi dei partecipanti indicati dal proprietario (peer id -> nome).
+    pub member_names: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -843,6 +861,10 @@ struct Incoming<'a> {
     local_peer_id: PeerId,
     incoming_attachments: &'a mut HashMap<(PeerId, [u8; 32]), HashSet<Option<String>>>,
     vault_jobs: &'a mpsc::UnboundedSender<VaultJobDone>,
+    /// I nostri dispositivi collegati (per riconoscerci nei gruppi).
+    own_devices: &'a HashMap<PeerId, DeviceEntry>,
+    /// Il nostro nome, per le menzioni `@nome` nei gruppi.
+    own_name: &'a str,
 }
 
 struct SyncConnections<'a> {
@@ -1479,6 +1501,8 @@ fn outbox_id(event: &ChatEvent) -> Option<[u8; 16]> {
     match event {
         ChatEvent::Text(message) => Some(message.id),
         ChatEvent::GroupText(group) => Some(group.message.id),
+        ChatEvent::GroupRelay(relay) => Some(relay.message.message.id),
+        ChatEvent::GroupLeave(leave) => Some(leave.id),
         ChatEvent::DeleteMessage(request) => Some(request.id),
         _ => None,
     }
@@ -1570,6 +1594,7 @@ impl RecentEvents {
     fn key(peer: PeerId, event: &ChatEvent) -> Option<(PeerId, [u8; 16])> {
         match event {
             ChatEvent::GroupText(group) => Some(group.message.id),
+            ChatEvent::GroupRelay(relay) => Some(relay.message.message.id),
             ChatEvent::Nudge(nudge) => Some(nudge.id),
             _ => None,
         }
@@ -1716,6 +1741,7 @@ impl Node {
             waiting_offers,
             attachment_receiver,
             events,
+            known_devices,
             ..
         } = self;
         let local_peer_id = *local_peer_id;
@@ -1783,14 +1809,19 @@ impl Node {
                     return Ok(LoopFlow::Continue);
                 };
                 let timestamp_ms = now_ms();
-                let recipients =
-                    match group_file_recipients(&group, local_peer_id, sessions, timestamp_ms) {
-                        Ok(recipients) => recipients,
-                        Err(message) => {
-                            report_file_failed(events, &manifest.filename, message);
-                            return Ok(LoopFlow::Continue);
-                        }
-                    };
+                let recipients = match group_file_recipients(
+                    &group,
+                    local_peer_id,
+                    known_devices,
+                    sessions,
+                    timestamp_ms,
+                ) {
+                    Ok(recipients) => recipients,
+                    Err(message) => {
+                        report_file_failed(events, &manifest.filename, message);
+                        return Ok(LoopFlow::Continue);
+                    }
+                };
                 let mut offered = 0;
                 for recipient in recipients {
                     if let Some(request_id) = send_event(
@@ -2451,7 +2482,9 @@ impl Node {
                 | ClientCommand::SendGroupFile { .. }
                 | ClientCommand::LoadOlderGroupMessages { .. }
                 | ClientCommand::ClearGroupConversation { .. }
-                | ClientCommand::DeleteChatGroup { .. }),
+                | ClientCommand::DeleteChatGroup { .. }
+                | ClientCommand::UpdateGroup { .. }
+                | ClientCommand::LeaveGroup { .. }),
             ) => return self.on_group_command(command),
             Some(
                 command @ (ClientCommand::ReadAttachment { .. }
@@ -3531,6 +3564,8 @@ impl Node {
                                 local_peer_id,
                                 incoming_attachments,
                                 vault_jobs: vault_jobs_tx,
+                                own_devices: known_devices,
+                                own_name: display_name,
                             },
                         ),
                         true,
@@ -3815,6 +3850,8 @@ impl Node {
                                                 local_peer_id,
                                                 incoming_attachments,
                                                 vault_jobs: vault_jobs_tx,
+                                                own_devices: known_devices,
+                                                own_name: display_name,
                                             },
                                         );
                                         if !matches!(&resp, ProtocolResponse::Rejected(_)) {
@@ -3989,6 +4026,8 @@ impl Node {
                                     local_peer_id,
                                     incoming_attachments,
                                     vault_jobs: vault_jobs_tx,
+                                    own_devices: known_devices,
+                                    own_name: display_name,
                                 },
                             );
                             if let Some(event) = client_event {
@@ -3997,6 +4036,37 @@ impl Node {
                             emit_contact_status(events, contact, &envelope.event);
                             if matches!(response, ProtocolResponse::Ack) {
                                 recent_events.remember(contact, &envelope.event);
+                                let mut courier = Courier {
+                                    swarm,
+                                    sessions,
+                                    devices: contact_devices,
+                                    sent_numbers,
+                                    pending_messages,
+                                    outbox,
+                                    pending_handshakes,
+                                    local_peer_id,
+                                };
+                                match &envelope.event {
+                                    ChatEvent::GroupText(message) => relay_group_text(
+                                        &mut courier,
+                                        history,
+                                        known_contacts,
+                                        known_devices,
+                                        contact,
+                                        message,
+                                    ),
+                                    ChatEvent::GroupLeave(leave) => on_group_leave(
+                                        &mut courier,
+                                        history,
+                                        events,
+                                        known_devices,
+                                        display_name,
+                                        peer_names,
+                                        contact,
+                                        leave,
+                                    )?,
+                                    _ => {}
+                                }
                             }
                             response
                         }
@@ -6509,9 +6579,22 @@ impl Node {
             prepared_files_tx,
             args,
             events,
+            known_devices,
+            display_name,
+            peer_names,
             ..
         } = self;
         let local_peer_id = *local_peer_id;
+        let mut courier = Courier {
+            swarm,
+            sessions,
+            devices: contact_devices,
+            sent_numbers,
+            pending_messages,
+            outbox,
+            pending_handshakes,
+            local_peer_id,
+        };
         match command {
             ClientCommand::CreateChatGroup { name, members } => {
                 let name = name.trim();
@@ -6542,38 +6625,32 @@ impl Node {
                     .collect::<Vec<_>>();
                 member_ids.push(local_peer_id.to_string());
                 member_ids.sort();
-                let group = GroupChatEntry {
+                let me = local_peer_id.to_string();
+                let mut group = GroupChatEntry {
                     id: hex_group_id(&group_id),
                     name: name.to_owned(),
-                    owner_peer: local_peer_id.to_string(),
+                    owner_peer: me.clone(),
                     members: member_ids,
-                    admins: Vec::new(),
-                    silenced: Vec::new(),
-                    bans: Vec::new(),
                     revision: 1,
+                    ..GroupChatEntry::default()
                 };
-                history.save_group_chat(&group)?;
+                group.member_names = group_member_names(&group, &me, display_name, peer_names);
                 let definition = group_definition(&group)?;
+                history.save_group_chat(&group)?;
                 for member in group
                     .members
                     .iter()
                     .filter_map(|value| value.parse::<PeerId>().ok())
                     .filter(|peer| *peer != local_peer_id)
                 {
-                    send_event(
-                        swarm,
-                        sessions,
-                        contact_devices,
-                        member,
-                        local_peer_id,
-                        sent_numbers,
-                        ChatEvent::GroupDefinition(definition.clone()),
-                    );
+                    courier.deliver(member, ChatEvent::GroupDefinition(definition.clone()));
                 }
                 send_group_chats(&history.group_chats()?, events);
+                record_group_notices(history, events, None, &group, &me);
+                let messages = group_conversation_messages(history, &group.id, None)?;
                 let _ = events.send(ClientEvent::GroupConversationLoaded {
                     group_id: group.id,
-                    messages: Vec::new(),
+                    messages,
                 });
             }
             ClientCommand::ModerateGroup {
@@ -6591,34 +6668,31 @@ impl Node {
                     });
                     return Ok(LoopFlow::Continue);
                 };
+                let Some(me) = group_self(&group, local_peer_id, known_devices) else {
+                    let _ = events.send(ClientEvent::Error {
+                        message: NOT_IN_GROUP.into(),
+                    });
+                    return Ok(LoopFlow::Continue);
+                };
+                let old = group.clone();
                 if let Err(message) =
-                    apply_group_moderation(&mut group, local_peer_id, peer, action, now_ms())
+                    apply_group_moderation(&mut group, &me, peer, action, now_ms())
                 {
                     let _ = events.send(ClientEvent::Error {
                         message: message.into(),
                     });
                     return Ok(LoopFlow::Continue);
                 }
-                history.save_group_chat(&group)?;
-                let definition = group_definition(&group)?;
-                let recipients = group
-                    .members
-                    .iter()
-                    .filter_map(|value| value.parse::<PeerId>().ok())
-                    .filter(|member| *member != local_peer_id && sessions.contains_key(member))
-                    .collect::<Vec<_>>();
-                for member in recipients {
-                    send_event(
-                        swarm,
-                        sessions,
-                        contact_devices,
-                        member,
-                        local_peer_id,
-                        sent_numbers,
-                        ChatEvent::GroupDefinition(definition.clone()),
-                    );
-                }
-                send_group_chats(&history.group_chats()?, events);
+                publish_group(
+                    &mut courier,
+                    history,
+                    events,
+                    known_devices,
+                    &old,
+                    &group,
+                    &me,
+                    &[],
+                )?;
             }
             ClientCommand::SendGroupText { group_id, text } => {
                 if let Err(message) = check_outgoing_text(&text) {
@@ -6639,7 +6713,13 @@ impl Node {
                     return Ok(LoopFlow::Continue);
                 };
                 let timestamp_ms = now_ms();
-                if !group_member_can_send(&group, &local_peer_id.to_string(), timestamp_ms) {
+                let Some(me) = group_self(&group, local_peer_id, known_devices) else {
+                    let _ = events.send(ClientEvent::Error {
+                        message: NOT_IN_GROUP.into(),
+                    });
+                    return Ok(LoopFlow::Continue);
+                };
+                if !group_member_can_send(&group, &me, timestamp_ms) {
                     let _ = events.send(ClientEvent::Error {
                         message: "non puoi scrivere: sei silenziato o bannato".into(),
                     });
@@ -6666,19 +6746,22 @@ impl Node {
                     message: message.clone(),
                     timestamp_ms,
                 });
+                // Anche a chi è offline: la coda di uscita lo consegna quando
+                // torna. Chi non è nostro contatto lo riceve dal proprietario.
                 let recipients = group
                     .members
                     .iter()
-                    .filter_map(|value| value.parse::<PeerId>().ok())
-                    .filter(|peer| {
-                        *peer != local_peer_id
-                            && sessions.contains_key(peer)
-                            && !active_group_ban(&group, &peer.to_string(), timestamp_ms)
+                    .filter(|member| {
+                        !is_own_member(member, local_peer_id, known_devices)
+                            && !active_group_ban(&group, member, timestamp_ms)
                     })
+                    .filter_map(|value| value.parse::<PeerId>().ok())
+                    .filter(|peer| known_contacts.contains(peer))
                     .collect::<Vec<_>>();
                 if recipients.is_empty() {
                     let _ = events.send(ClientEvent::Error {
-                        message: "nessun partecipante è online con una sessione protetta".into(),
+                        message: "nel gruppo non c'è nessun altro partecipante raggiungibile"
+                            .into(),
                     });
                     return Ok(LoopFlow::Continue);
                 }
@@ -6691,43 +6774,23 @@ impl Node {
                         &args.emotes,
                         events,
                     ) {
-                        deliver_event(
-                            swarm,
-                            sessions,
-                            contact_devices,
-                            sent_numbers,
-                            pending_messages,
-                            outbox,
-                            pending_handshakes,
-                            local_peer_id,
-                            recipient,
-                            ChatEvent::EmoticonOffer(offer),
-                        );
+                        courier.deliver(recipient, ChatEvent::EmoticonOffer(offer));
                     }
-                    deliver_event(
-                        swarm,
-                        sessions,
-                        contact_devices,
-                        sent_numbers,
-                        pending_messages,
-                        outbox,
-                        pending_handshakes,
-                        local_peer_id,
-                        recipient,
-                        group_event.clone(),
-                    );
+                    courier.deliver(recipient, group_event.clone());
                 }
-                history.record(
+                let event_id = hex_group_id(&group_message_id);
+                history.record_with_id(
+                    &event_id,
                     &group_history_key(&group_id),
                     "out",
-                    &format!("group-text:{local_peer_id}"),
+                    &format!("group-text:{me}"),
                     &encode_text_history(&message)?,
                     timestamp_ms,
                 )?;
                 let _ = events.send(ClientEvent::GroupMessage {
                     message: ClientGroupMessage {
                         group_id,
-                        sender_peer_id: local_peer_id.to_string(),
+                        sender_peer_id: me,
                         direction: "out".into(),
                         kind: "text".into(),
                         body: text,
@@ -6742,7 +6805,7 @@ impl Node {
                             .collect(),
                         attachment_id: None,
                         attachment_mime: None,
-                        event_id: None,
+                        event_id: Some(event_id),
                     },
                 });
             }
@@ -6760,9 +6823,13 @@ impl Node {
                     });
                     return Ok(LoopFlow::Continue);
                 };
-                if let Err(message) =
-                    group_file_recipients(&group, local_peer_id, sessions, now_ms())
-                {
+                if let Err(message) = group_file_recipients(
+                    &group,
+                    local_peer_id,
+                    known_devices,
+                    courier.sessions,
+                    now_ms(),
+                ) {
                     let _ = events.send(ClientEvent::Error {
                         message: message.into(),
                     });
@@ -6817,6 +6884,150 @@ impl Node {
                     }
                 }
             }
+            ClientCommand::UpdateGroup {
+                group_id,
+                name,
+                add,
+                remove,
+            } => {
+                let fail = |message: &str| {
+                    let _ = events.send(ClientEvent::Error {
+                        message: message.into(),
+                    });
+                    Ok(LoopFlow::Continue)
+                };
+                let Some(mut group) = history.group_chat(&group_id)? else {
+                    return fail("chat di gruppo non trovata");
+                };
+                let Some(me) = group_self(&group, local_peer_id, known_devices) else {
+                    return fail(NOT_IN_GROUP);
+                };
+                let owner = me == group.owner_peer;
+                let old = group.clone();
+                if let Some(name) = name {
+                    let name = name.trim();
+                    if name.is_empty() || name.len() > 64 {
+                        return fail("nome della chat non valido");
+                    }
+                    if !owner && !group.admins.contains(&me) {
+                        return fail("solo proprietario e amministratori possono rinominare");
+                    }
+                    name.clone_into(&mut group.name);
+                }
+                if !owner && (!add.is_empty() || !remove.is_empty()) {
+                    return fail("solo il proprietario può cambiare i partecipanti");
+                }
+                for peer in &add {
+                    if !known_contacts.contains(peer) {
+                        return fail("puoi aggiungere solo i tuoi contatti");
+                    }
+                    let id = peer.to_string();
+                    if !group.members.contains(&id) {
+                        group.members.push(id);
+                    }
+                }
+                let mut removed = Vec::new();
+                for peer in &remove {
+                    let id = peer.to_string();
+                    if id == group.owner_peer {
+                        return fail("il proprietario non può essere rimosso");
+                    }
+                    if group.members.contains(&id) {
+                        strip_group_member(&mut group, &id);
+                        removed.push(*peer);
+                    }
+                }
+                group.members.sort();
+                if group.members.len() > 32 {
+                    return fail("un gruppo ha al massimo 32 partecipanti");
+                }
+                if group.name == old.name && group.members == old.members {
+                    return fail("nessuna modifica da applicare");
+                }
+                // Un amministratore non può cambiare i nomi dei partecipanti.
+                if owner {
+                    group.member_names = group_member_names(&group, &me, display_name, peer_names);
+                }
+                group.departed.clear();
+                group.revision = group.revision.checked_add(1).ok_or("revisioni esaurite")?;
+                publish_group(
+                    &mut courier,
+                    history,
+                    events,
+                    known_devices,
+                    &old,
+                    &group,
+                    &me,
+                    &removed,
+                )?;
+            }
+            ClientCommand::LeaveGroup { group_id } => {
+                let parsed_id = match parse_group_id(&group_id) {
+                    Ok(id) => id,
+                    Err(message) => {
+                        let _ = events.send(ClientEvent::Error { message });
+                        return Ok(LoopFlow::Continue);
+                    }
+                };
+                let Some(mut group) = history.group_chat(&group_id)? else {
+                    return Ok(LoopFlow::Continue);
+                };
+                let Some(me) = group_self(&group, local_peer_id, known_devices) else {
+                    let _ = events.send(ClientEvent::Error {
+                        message: NOT_IN_GROUP.into(),
+                    });
+                    return Ok(LoopFlow::Continue);
+                };
+                let old = group.clone();
+                strip_group_member(&mut group, &me);
+                group.departed = vec![me.clone()];
+                if me == old.owner_peer {
+                    // Il gruppo passa al primo amministratore, altrimenti al
+                    // primo partecipante; se non resta nessuno si chiude.
+                    let Some(next) = group
+                        .admins
+                        .first()
+                        .or_else(|| group.members.first())
+                        .cloned()
+                    else {
+                        history.delete_group_chat(&group_id)?;
+                        send_group_chats(&history.group_chats()?, events);
+                        return Ok(LoopFlow::Continue);
+                    };
+                    group.admins.retain(|admin| *admin != next);
+                    group.silenced.retain(|peer| *peer != next);
+                    group.bans.retain(|ban| ban.peer_id != next);
+                    group.owner_peer = next;
+                    group.revision = group.revision.checked_add(1).ok_or("revisioni esaurite")?;
+                    publish_group(
+                        &mut courier,
+                        history,
+                        events,
+                        known_devices,
+                        &old,
+                        &group,
+                        &me,
+                        &[],
+                    )?;
+                } else {
+                    if let Ok(owner) = group.owner_peer.parse::<PeerId>() {
+                        let mut id = [0_u8; 16];
+                        OsRng.fill_bytes(&mut id);
+                        courier.deliver(
+                            owner,
+                            ChatEvent::GroupLeave(GroupLeave {
+                                group_id: parsed_id,
+                                id,
+                            }),
+                        );
+                    }
+                    // Resta la cronologia; la revisione la porta il
+                    // proprietario quando riceve l'uscita.
+                    history.save_group_chat(&group)?;
+                    send_group_chats(&history.group_chats()?, events);
+                    record_group_notices(history, events, Some(&old), &group, &me);
+                }
+            }
             _ => {}
         }
         Ok(LoopFlow::Continue)
@@ -6848,6 +7059,8 @@ impl Node {
             incoming_attachments,
             pending_inbound_offers,
             peer_names,
+            known_devices,
+            display_name,
             args,
             events,
             ..
@@ -6969,6 +7182,8 @@ impl Node {
                         local_peer_id,
                         incoming_attachments,
                         vault_jobs: vault_jobs_tx,
+                        own_devices: known_devices,
+                        own_name: display_name,
                     },
                 );
                 if !matches!(&response, ProtocolResponse::Rejected(_)) {
@@ -7370,7 +7585,7 @@ fn report_undelivered(
             let what = match other {
                 ChatEvent::Nudge(_) => "il trillo",
                 ChatEvent::DeleteMessage(_) => "la cancellazione per tutti",
-                ChatEvent::GroupText(_) => "un messaggio di gruppo",
+                ChatEvent::GroupText(_) | ChatEvent::GroupRelay(_) => "un messaggio di gruppo",
                 _ => "un messaggio",
             };
             let _ = events.send(ClientEvent::Error {
@@ -7638,21 +7853,25 @@ fn spawn_finalize(tx: &mpsc::UnboundedSender<VaultJobDone>, peer: PeerId, job: F
 fn group_file_recipients(
     group: &GroupChatEntry,
     local_peer_id: PeerId,
+    own_devices: &HashMap<PeerId, DeviceEntry>,
     sessions: &HashMap<PeerId, RatchetSession>,
     timestamp_ms: u64,
 ) -> Result<Vec<PeerId>, &'static str> {
-    if !group_member_can_send(group, &local_peer_id.to_string(), timestamp_ms) {
+    let Some(me) = group_self(group, local_peer_id, own_devices) else {
+        return Err(NOT_IN_GROUP);
+    };
+    if !group_member_can_send(group, &me, timestamp_ms) {
         return Err("non puoi inviare file: sei silenziato o bannato");
     }
     let recipients = group
         .members
         .iter()
-        .filter_map(|value| value.parse::<PeerId>().ok())
-        .filter(|peer| {
-            *peer != local_peer_id
-                && sessions.contains_key(peer)
-                && !active_group_ban(group, &peer.to_string(), timestamp_ms)
+        .filter(|member| {
+            !is_own_member(member, local_peer_id, own_devices)
+                && !active_group_ban(group, member, timestamp_ms)
         })
+        .filter_map(|value| value.parse::<PeerId>().ok())
+        .filter(|peer| sessions.contains_key(peer))
         .collect::<Vec<_>>();
     if recipients.is_empty() {
         return Err("nessun partecipante è online con una sessione protetta");
@@ -7696,6 +7915,12 @@ fn group_conversation_messages(
                         .kind
                         .strip_prefix("group-file:")
                         .map(|sender| ("file", sender.to_owned()))
+                })
+                .or_else(|| {
+                    entry
+                        .kind
+                        .strip_prefix("group-notice:")
+                        .map(|actor| ("notice", actor.to_owned()))
                 })?;
             let attachment = (kind == "file")
                 .then(|| decode_attachment(&entry.body))
@@ -8427,6 +8652,8 @@ fn client_event_from_chat(
         ChatEvent::DeleteMessage(_) | ChatEvent::AttachmentCancelled(_) => None,
         ChatEvent::GroupDefinition(_)
         | ChatEvent::GroupText(_)
+        | ChatEvent::GroupRelay(_)
+        | ChatEvent::GroupLeave(_)
         | ChatEvent::GroupAttachmentOffer(_) => None,
     }
 }
@@ -9269,6 +9496,13 @@ fn validate_envelope(
         ChatEvent::GroupText(message) => {
             validate_text_message(&message.message).map_err(|_| "messaggio di gruppo non valido")
         }
+        ChatEvent::GroupRelay(relay) => {
+            if relay.origin.parse::<PeerId>().is_err() {
+                return Err("messaggio di gruppo non valido");
+            }
+            validate_text_message(&relay.message.message)
+                .map_err(|_| "messaggio di gruppo non valido")
+        }
         ChatEvent::Nudge(nudge) if nudge.intensity != 1 => Err("intensità trillo non valida"),
         ChatEvent::Presence(presence)
             if presence.display_name.trim().is_empty() || presence.display_name.len() > 64 =>
@@ -9351,14 +9585,99 @@ fn already_received(
     if recent.contains(peer, event) {
         return true;
     }
-    match event {
-        ChatEvent::Text(message) if message.id != [0u8; 16] => history
-            .event_meta(&hex_group_id(&message.id))
+    let id = match event {
+        ChatEvent::Text(message) => message.id,
+        ChatEvent::GroupText(group) => group.message.id,
+        ChatEvent::GroupRelay(relay) => relay.message.message.id,
+        _ => return false,
+    };
+    id != [0u8; 16]
+        && history
+            .event_meta(&hex_group_id(&id))
             .ok()
             .flatten()
-            .is_some(),
-        _ => false,
+            .is_some()
+}
+
+/// `text` nomina `name` con `@nome` (senza distinguere maiuscole).
+fn mentions(text: &str, name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && text
+            .to_lowercase()
+            .contains(&format!("@{}", name.to_lowercase()))
+}
+
+/// Un messaggio di gruppo scritto da `sender` (arrivato da lui o inoltrato
+/// dal proprietario).
+fn receive_group_text(
+    sender: &str,
+    group_message: &GroupTextMessage,
+    context: &mut Incoming<'_>,
+) -> ProtocolResponse {
+    let id = hex_group_id(&group_message.group_id);
+    let group = match context.history.group_chat(&id) {
+        Ok(Some(group)) => group,
+        Ok(None) => return ProtocolResponse::Rejected("chat di gruppo sconosciuta".into()),
+        Err(error) => return ProtocolResponse::Rejected(error.to_string()),
+    };
+    let received_at = now_ms();
+    let Some(me) = group_self(&group, context.local_peer_id, context.own_devices) else {
+        return ProtocolResponse::Rejected(NOT_IN_GROUP.into());
+    };
+    if !group_member_can_send(&group, sender, received_at)
+        || active_group_ban(&group, &me, received_at)
+    {
+        return ProtocolResponse::Rejected("messaggio bloccato dalla moderazione".into());
     }
+    let encoded = match encode_text_history(&group_message.message) {
+        Ok(encoded) => encoded,
+        Err(error) => return ProtocolResponse::Rejected(error.to_string()),
+    };
+    let timestamp_ms = remote_timestamp(group_message.timestamp_ms, received_at);
+    let event_id = hex_group_id(&group_message.message.id);
+    if let Err(error) = context.history.record_with_id(
+        &event_id,
+        &group_history_key(&id),
+        "in",
+        &format!("group-text:{sender}"),
+        &encoded,
+        timestamp_ms,
+    ) {
+        return ProtocolResponse::Rejected(error.to_string());
+    }
+    let _ = context.events.send(ClientEvent::GroupMessage {
+        message: ClientGroupMessage {
+            group_id: id.clone(),
+            sender_peer_id: sender.to_owned(),
+            direction: "in".into(),
+            kind: "text".into(),
+            body: group_message.message.text.clone(),
+            timestamp_ms,
+            emoticons: group_message
+                .message
+                .emoticons
+                .iter()
+                .map(|span| ClientEmoticonSpan {
+                    start: span.start,
+                    end: span.end,
+                    asset_id: hex_asset_id(&span.asset_id),
+                })
+                .collect(),
+            attachment_id: None,
+            attachment_mime: None,
+            event_id: Some(event_id),
+        },
+    });
+    // Una menzione passa anche se il gruppo è silenziato.
+    let mentioned = mentions(&group_message.message.text, context.own_name);
+    notify(
+        notification_allowed(context, &format!("group:{id}"))
+            || (context.notifications && mentioned),
+        &group.name,
+        &group_message.message.text,
+    );
+    ProtocolResponse::Ack
 }
 
 fn receive_event(peer: PeerId, event: &ChatEvent, context: &mut Incoming<'_>) -> ProtocolResponse {
@@ -9430,24 +9749,26 @@ fn receive_event(peer: PeerId, event: &ChatEvent, context: &mut Incoming<'_>) ->
         }
         ChatEvent::GroupDefinition(definition) => {
             let sender = peer.to_string();
-            if !definition
+            let included = definition
                 .members
-                .contains(&context.local_peer_id.to_string())
-            {
-                return ProtocolResponse::Rejected("invito al gruppo non autorizzato".into());
-            }
+                .iter()
+                .any(|member| is_own_member(member, context.local_peer_id, context.own_devices));
             let id = hex_group_id(&definition.group_id);
             let existing = match context.history.group_chat(&id) {
                 Ok(existing) => existing,
                 Err(error) => return ProtocolResponse::Rejected(error.to_string()),
             };
             match &existing {
-                None if definition.owner_peer != sender => {
+                None if !included || definition.owner_peer != sender => {
                     return ProtocolResponse::Rejected("invito al gruppo non autorizzato".into());
                 }
+                Some(group) if group.revision > definition.revision => {
+                    return ProtocolResponse::Rejected("definizione del gruppo non valida".into());
+                }
+                // Solo il proprietario può cedere il gruppo o toglierci.
                 Some(group)
-                    if group.owner_peer != definition.owner_peer
-                        || group.revision > definition.revision =>
+                    if sender != group.owner_peer
+                        && (group.owner_peer != definition.owner_peer || !included) =>
                 {
                     return ProtocolResponse::Rejected("definizione del gruppo non valida".into());
                 }
@@ -9478,6 +9799,8 @@ fn receive_event(peer: PeerId, event: &ChatEvent, context: &mut Incoming<'_>) ->
                 silenced: definition.silenced.clone(),
                 bans: definition.bans.clone(),
                 revision: definition.revision,
+                member_names: definition.member_names.clone(),
+                departed: definition.departed.clone(),
             };
             if let Err(error) = context.history.save_group_chat(&group) {
                 return ProtocolResponse::Rejected(error.to_string());
@@ -9485,71 +9808,40 @@ fn receive_event(peer: PeerId, event: &ChatEvent, context: &mut Incoming<'_>) ->
             if let Ok(groups) = context.history.group_chats() {
                 send_group_chats(&groups, context.events);
             }
+            record_group_notices(
+                context.history,
+                context.events,
+                existing.as_ref(),
+                &group,
+                &sender,
+            );
             if existing.is_none() {
+                let messages =
+                    group_conversation_messages(context.history, &id, None).unwrap_or_default();
                 let _ = context.events.send(ClientEvent::GroupConversationLoaded {
                     group_id: id.clone(),
-                    messages: Vec::new(),
+                    messages,
                 });
             }
             ProtocolResponse::Ack
         }
         ChatEvent::GroupText(group_message) => {
-            let id = hex_group_id(&group_message.group_id);
-            let group = match context.history.group_chat(&id) {
-                Ok(Some(group)) => group,
-                Ok(None) => return ProtocolResponse::Rejected("chat di gruppo sconosciuta".into()),
-                Err(error) => return ProtocolResponse::Rejected(error.to_string()),
-            };
-            let received_at = now_ms();
-            if !group_member_can_send(&group, &peer.to_string(), received_at)
-                || active_group_ban(&group, &context.local_peer_id.to_string(), received_at)
-            {
-                return ProtocolResponse::Rejected("messaggio bloccato dalla moderazione".into());
-            }
-            let encoded = match encode_text_history(&group_message.message) {
-                Ok(encoded) => encoded,
-                Err(error) => return ProtocolResponse::Rejected(error.to_string()),
-            };
-            let timestamp_ms = remote_timestamp(group_message.timestamp_ms, received_at);
-            if let Err(error) = context.history.record(
-                &group_history_key(&id),
-                "in",
-                &format!("group-text:{peer}"),
-                &encoded,
-                timestamp_ms,
-            ) {
-                return ProtocolResponse::Rejected(error.to_string());
-            }
-            let _ = context.events.send(ClientEvent::GroupMessage {
-                message: ClientGroupMessage {
-                    group_id: id.clone(),
-                    sender_peer_id: peer.to_string(),
-                    direction: "in".into(),
-                    kind: "text".into(),
-                    body: group_message.message.text.clone(),
-                    timestamp_ms,
-                    emoticons: group_message
-                        .message
-                        .emoticons
-                        .iter()
-                        .map(|span| ClientEmoticonSpan {
-                            start: span.start,
-                            end: span.end,
-                            asset_id: hex_asset_id(&span.asset_id),
-                        })
-                        .collect(),
-                    attachment_id: None,
-                    attachment_mime: None,
-                    event_id: None,
-                },
-            });
-            notify(
-                notification_allowed(context, &format!("group:{id}")),
-                &group.name,
-                &group_message.message.text,
-            );
-            ProtocolResponse::Ack
+            receive_group_text(&peer.to_string(), group_message, context)
         }
+        ChatEvent::GroupRelay(relay) => {
+            let id = hex_group_id(&relay.message.group_id);
+            match context.history.group_chat(&id) {
+                Ok(Some(group)) if group.owner_peer == peer.to_string() => {}
+                Ok(_) => return ProtocolResponse::Rejected("inoltro non autorizzato".into()),
+                Err(error) => return ProtocolResponse::Rejected(error.to_string()),
+            }
+            if is_own_member(&relay.origin, context.local_peer_id, context.own_devices) {
+                return ProtocolResponse::Ack;
+            }
+            receive_group_text(&relay.origin, &relay.message, context)
+        }
+        // Lo gestisce il loop, che può pubblicare la nuova definizione.
+        ChatEvent::GroupLeave(_) => ProtocolResponse::Ack,
         ChatEvent::GroupAttachmentOffer(offer) => {
             let id = hex_group_id(&offer.group_id);
             let group = match context.history.group_chat(&id) {
@@ -10265,8 +10557,16 @@ fn validate_group_definition(group: &GroupDefinition) -> Result<(), &'static str
         || group.name.trim().is_empty()
         || group.name.len() > 64
         || group.revision == 0
-        || group.members.len() < 3
         || group.members.len() > 32
+        || group.member_names.len() > group.members.len()
+        || group.member_names.iter().any(|(peer, name)| {
+            !group.members.contains(peer) || name.trim().is_empty() || name.len() > 64
+        })
+        || group.departed.len() > 32
+        || group
+            .departed
+            .iter()
+            .any(|peer| group.members.contains(peer))
         || !group.members.contains(&group.owner_peer)
     {
         return Err("definizione del gruppo non valida");
@@ -10329,12 +10629,12 @@ fn group_member_can_send(group: &GroupChatEntry, peer: &str, timestamp_ms: u64) 
 
 fn apply_group_moderation(
     group: &mut GroupChatEntry,
-    actor: PeerId,
+    actor: &str,
     target: PeerId,
     action: GroupModeration,
     timestamp_ms: u64,
 ) -> Result<(), &'static str> {
-    let actor = actor.to_string();
+    let actor = actor.to_owned();
     let target = target.to_string();
     let owner = actor == group.owner_peer;
     let admin = group.admins.contains(&actor);
@@ -10415,8 +10715,339 @@ fn apply_group_moderation(
     {
         return Err("nessuna modifica da applicare");
     }
+    group.departed.clear();
     group.revision = group.revision.checked_add(1).ok_or("revisioni esaurite")?;
     Ok(())
+}
+
+/// Consegna eventi ai contatti: subito se c'è una sessione, altrimenti in
+/// coda finché il contatto torna raggiungibile.
+struct Courier<'a> {
+    swarm: &'a mut Swarm<Behaviour>,
+    sessions: &'a mut HashMap<PeerId, RatchetSession>,
+    devices: &'a ContactDevices,
+    sent_numbers: &'a mut HashMap<PeerId, u64>,
+    pending_messages: &'a mut HashMap<request_response::OutboundRequestId, PendingMessage>,
+    outbox: &'a mut Outbox,
+    pending_handshakes: &'a mut Handshakes,
+    local_peer_id: PeerId,
+}
+
+impl Courier<'_> {
+    fn deliver(&mut self, peer: PeerId, event: ChatEvent) {
+        deliver_event(
+            self.swarm,
+            self.sessions,
+            self.devices,
+            self.sent_numbers,
+            self.pending_messages,
+            self.outbox,
+            self.pending_handshakes,
+            self.local_peer_id,
+            peer,
+            event,
+        );
+    }
+}
+
+/// `member` è questo account: il nostro peer id o quello di un nostro
+/// dispositivo collegato. I gruppi sono sincronizzati tra i dispositivi, ma i
+/// contatti ci conoscono con un solo id.
+fn is_own_member(
+    member: &str,
+    local_peer_id: PeerId,
+    own_devices: &HashMap<PeerId, DeviceEntry>,
+) -> bool {
+    member
+        .parse::<PeerId>()
+        .is_ok_and(|peer| peer == local_peer_id || own_devices.contains_key(&peer))
+}
+
+/// Il partecipante che rappresenta questo account, se ne facciamo parte.
+fn group_self(
+    group: &GroupChatEntry,
+    local_peer_id: PeerId,
+    own_devices: &HashMap<PeerId, DeviceEntry>,
+) -> Option<String> {
+    group
+        .members
+        .iter()
+        .find(|member| is_own_member(member, local_peer_id, own_devices))
+        .cloned()
+}
+
+/// Toglie un partecipante dal gruppo con ruoli e sanzioni.
+fn strip_group_member(group: &mut GroupChatEntry, member: &str) {
+    group.members.retain(|value| value != member);
+    group.admins.retain(|value| value != member);
+    group.silenced.retain(|value| value != member);
+    group.bans.retain(|ban| ban.peer_id != member);
+    group.member_names.retain(|(peer, _)| peer != member);
+}
+
+fn clip_name(name: &str) -> String {
+    let name = name.trim();
+    let mut end = name.len().min(64);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].to_owned()
+}
+
+/// Nomi dei partecipanti come li conosce chi pubblica la definizione: il
+/// nostro, quelli in rubrica, altrimenti quelli già noti.
+fn group_member_names(
+    group: &GroupChatEntry,
+    me: &str,
+    display_name: &str,
+    peer_names: &HashMap<PeerId, String>,
+) -> Vec<(String, String)> {
+    group
+        .members
+        .iter()
+        .filter_map(|member| {
+            let name = if member == me {
+                Some(display_name.to_owned())
+            } else {
+                member
+                    .parse::<PeerId>()
+                    .ok()
+                    .and_then(|peer| peer_names.get(&peer).cloned())
+                    .or_else(|| {
+                        group
+                            .member_names
+                            .iter()
+                            .find(|(peer, _)| peer == member)
+                            .map(|(_, name)| name.clone())
+                    })
+            }?;
+            let name = clip_name(&name);
+            (!name.is_empty()).then(|| (member.clone(), name))
+        })
+        .collect()
+}
+
+/// Avvisi da mostrare in cronologia per il passaggio da `old` a `new`,
+/// nel formato `tipo:valore` (la UI li traduce).
+fn group_change_notices(old: Option<&GroupChatEntry>, new: &GroupChatEntry) -> Vec<String> {
+    let Some(old) = old else {
+        return vec![format!("created:{}", new.name)];
+    };
+    // `tipo:peer:nome`: il nome serve a chi non ha quel partecipante in
+    // rubrica, anche dopo che è uscito dalla lista.
+    let about = |kind: &str, member: &str| {
+        let name = new
+            .member_names
+            .iter()
+            .chain(&old.member_names)
+            .find(|(peer, _)| peer == member)
+            .map(|(_, name)| name.as_str())
+            .unwrap_or_default();
+        format!("{kind}:{member}:{name}")
+    };
+    let mut notices = Vec::new();
+    if old.name != new.name {
+        notices.push(format!("renamed:{}", new.name));
+    }
+    for member in new
+        .members
+        .iter()
+        .filter(|member| !old.members.contains(member))
+    {
+        notices.push(about("added", member));
+    }
+    for member in old
+        .members
+        .iter()
+        .filter(|member| !new.members.contains(member))
+    {
+        if new.departed.contains(member) {
+            notices.push(about("left", member));
+        } else if *member != new.owner_peer {
+            notices.push(about("removed", member));
+        }
+    }
+    if old.owner_peer != new.owner_peer {
+        notices.push(about("owner", &new.owner_peer));
+    }
+    for member in new
+        .admins
+        .iter()
+        .filter(|member| !old.admins.contains(member))
+    {
+        notices.push(about("admin", member));
+    }
+    notices
+}
+
+/// Salva in cronologia gli avvisi di un cambio del gruppo. L'id dipende da
+/// gruppo, revisione e testo: i nostri dispositivi che ricevono la stessa
+/// definizione non duplicano l'avviso.
+fn record_group_notices(
+    history: &History,
+    events: &mpsc::UnboundedSender<ClientEvent>,
+    old: Option<&GroupChatEntry>,
+    new: &GroupChatEntry,
+    actor: &str,
+) {
+    let timestamp_ms = now_ms();
+    for notice in group_change_notices(old, new) {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(new.id.as_bytes());
+        hasher.update(&new.revision.to_be_bytes());
+        hasher.update(notice.as_bytes());
+        let event_id: String = hasher.finalize().as_bytes()[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if history.event_meta(&event_id).ok().flatten().is_some() {
+            continue;
+        }
+        if history
+            .record_with_id(
+                &event_id,
+                &group_history_key(&new.id),
+                "in",
+                &format!("group-notice:{actor}"),
+                &notice,
+                timestamp_ms,
+            )
+            .is_err()
+        {
+            continue;
+        }
+        let _ = events.send(ClientEvent::GroupMessage {
+            message: ClientGroupMessage {
+                group_id: new.id.clone(),
+                sender_peer_id: actor.to_owned(),
+                direction: "in".into(),
+                kind: "notice".into(),
+                body: notice,
+                timestamp_ms,
+                emoticons: Vec::new(),
+                attachment_id: None,
+                attachment_mime: None,
+                event_id: Some(event_id),
+            },
+        });
+    }
+}
+
+/// Salva una nuova revisione del gruppo che abbiamo cambiato noi e la manda
+/// a tutti i partecipanti (in coda per chi è offline) e a `extra` (chi è
+/// appena stato tolto, perché lo sappia).
+#[allow(clippy::too_many_arguments)]
+fn publish_group(
+    courier: &mut Courier<'_>,
+    history: &History,
+    events: &mpsc::UnboundedSender<ClientEvent>,
+    own_devices: &HashMap<PeerId, DeviceEntry>,
+    old: &GroupChatEntry,
+    group: &GroupChatEntry,
+    me: &str,
+    extra: &[PeerId],
+) -> Result<(), Box<dyn Error>> {
+    let definition = group_definition(group)?;
+    history.save_group_chat(group)?;
+    send_group_chats(&history.group_chats()?, events);
+    record_group_notices(history, events, Some(old), group, me);
+    let local_peer_id = courier.local_peer_id;
+    let recipients = group
+        .members
+        .iter()
+        .filter(|member| !is_own_member(member, local_peer_id, own_devices))
+        .filter_map(|member| member.parse::<PeerId>().ok())
+        .chain(extra.iter().copied())
+        .collect::<HashSet<_>>();
+    for peer in recipients {
+        courier.deliver(peer, ChatEvent::GroupDefinition(definition.clone()));
+    }
+    Ok(())
+}
+
+/// Il proprietario inoltra un messaggio di gruppo appena ricevuto ai
+/// partecipanti che il mittente potrebbe non raggiungere (non suoi
+/// contatti). Chi lo riceve due volte lo scarta per id.
+#[allow(clippy::too_many_arguments)]
+fn relay_group_text(
+    courier: &mut Courier<'_>,
+    history: &History,
+    known_contacts: &HashSet<PeerId>,
+    own_devices: &HashMap<PeerId, DeviceEntry>,
+    origin: PeerId,
+    message: &GroupTextMessage,
+) {
+    let local_peer_id = courier.local_peer_id;
+    let Ok(Some(group)) = history.group_chat(&hex_group_id(&message.group_id)) else {
+        return;
+    };
+    if group_self(&group, local_peer_id, own_devices).as_deref() != Some(group.owner_peer.as_str())
+    {
+        return;
+    }
+    let now = now_ms();
+    let origin_id = origin.to_string();
+    for peer in group
+        .members
+        .iter()
+        .filter(|member| {
+            **member != origin_id
+                && !is_own_member(member, local_peer_id, own_devices)
+                && !active_group_ban(&group, member, now)
+        })
+        .filter_map(|member| member.parse::<PeerId>().ok())
+        .filter(|peer| known_contacts.contains(peer))
+        .collect::<Vec<_>>()
+    {
+        courier.deliver(
+            peer,
+            ChatEvent::GroupRelay(GroupRelayMessage {
+                origin: origin_id.clone(),
+                message: message.clone(),
+            }),
+        );
+    }
+}
+
+/// Il proprietario toglie dal gruppo chi ha chiesto di uscire e pubblica la
+/// nuova revisione.
+#[allow(clippy::too_many_arguments)]
+fn on_group_leave(
+    courier: &mut Courier<'_>,
+    history: &History,
+    events: &mpsc::UnboundedSender<ClientEvent>,
+    own_devices: &HashMap<PeerId, DeviceEntry>,
+    display_name: &str,
+    peer_names: &HashMap<PeerId, String>,
+    peer: PeerId,
+    leave: &GroupLeave,
+) -> Result<(), Box<dyn Error>> {
+    let Some(mut group) = history.group_chat(&hex_group_id(&leave.group_id))? else {
+        return Ok(());
+    };
+    let local_peer_id = courier.local_peer_id;
+    let Some(me) = group_self(&group, local_peer_id, own_devices) else {
+        return Ok(());
+    };
+    let member = peer.to_string();
+    if me != group.owner_peer || member == group.owner_peer || !group.members.contains(&member) {
+        return Ok(());
+    }
+    let old = group.clone();
+    strip_group_member(&mut group, &member);
+    group.departed = vec![member];
+    group.member_names = group_member_names(&group, &me, display_name, peer_names);
+    group.revision = group.revision.checked_add(1).ok_or("revisioni esaurite")?;
+    publish_group(
+        courier,
+        history,
+        events,
+        own_devices,
+        &old,
+        &group,
+        &me,
+        &[peer],
+    )
 }
 
 fn admin_group_update_allowed(
@@ -10427,8 +11058,9 @@ fn admin_group_update_allowed(
     // ponytail: revisioni lineari; passare a un log firmato se servono moderatori concorrenti offline.
     existing.admins.iter().any(|admin| admin == actor)
         && definition.revision == existing.revision.checked_add(1).unwrap_or_default()
-        && definition.name == existing.name
         && definition.owner_peer == existing.owner_peer
+        && definition.member_names == existing.member_names
+        && definition.departed.is_empty()
         && definition.members == existing.members
         && definition.admins == existing.admins
 }
@@ -10492,6 +11124,8 @@ fn group_definition(group: &GroupChatEntry) -> Result<GroupDefinition, String> {
         silenced: group.silenced.clone(),
         bans: group.bans.clone(),
         revision: group.revision,
+        member_names: group.member_names.clone(),
+        departed: group.departed.clone(),
     };
     validate_group_definition(&definition).map_err(str::to_owned)?;
     Ok(definition)
@@ -10826,6 +11460,7 @@ fn send_group_chats(groups: &[GroupChatEntry], events: &mpsc::UnboundedSender<Cl
                     expires_at_ms: ban.expires_at_ms,
                 })
                 .collect(),
+            member_names: group.member_names.iter().cloned().collect(),
         })
         .collect();
     let _ = events.send(ClientEvent::GroupChatsUpdated { groups });
@@ -11799,7 +12434,7 @@ mod tests {
     }
 
     #[test]
-    fn group_definition_requires_an_owner_and_three_unique_members() {
+    fn group_definition_requires_an_owner_and_unique_members() {
         let owner = PeerId::from(Keypair::generate_ed25519().public()).to_string();
         let alice = PeerId::from(Keypair::generate_ed25519().public()).to_string();
         let bob = PeerId::from(Keypair::generate_ed25519().public()).to_string();
@@ -11812,8 +12447,15 @@ mod tests {
             silenced: Vec::new(),
             bans: Vec::new(),
             revision: 1,
+            member_names: Vec::new(),
+            departed: Vec::new(),
         };
         assert_eq!(validate_group_definition(&group), Ok(()));
+        group.member_names = vec![(group.members[1].clone(), "Alice".into())];
+        assert_eq!(validate_group_definition(&group), Ok(()));
+        group.departed = vec![group.members[1].clone()];
+        assert!(validate_group_definition(&group).is_err());
+        group.departed.clear();
         group.members[2] = group.members[1].clone();
         assert_eq!(
             validate_group_definition(&group),
@@ -11832,15 +12474,14 @@ mod tests {
             owner_peer: owner.to_string(),
             members: vec![owner.to_string(), admin.to_string(), member.to_string()],
             admins: vec![admin.to_string()],
-            silenced: Vec::new(),
-            bans: Vec::new(),
             revision: 1,
+            ..GroupChatEntry::default()
         };
         let before_admin_update = group.clone();
 
         apply_group_moderation(
             &mut group,
-            admin,
+            &admin.to_string(),
             member,
             GroupModeration::SetSilenced(true),
             1_000,
@@ -11862,7 +12503,7 @@ mod tests {
         assert!(!group_member_can_send(&group, &member.to_string(), 1_000));
         assert!(apply_group_moderation(
             &mut group,
-            admin,
+            &admin.to_string(),
             member,
             GroupModeration::SetAdmin(true),
             1_000,
@@ -11871,7 +12512,7 @@ mod tests {
 
         apply_group_moderation(
             &mut group,
-            owner,
+            &owner.to_string(),
             member,
             GroupModeration::Ban(Some(60_000)),
             1_000,
@@ -12814,6 +13455,151 @@ mod tests {
                 alice.shutdown().await;
                 bob.shutdown().await;
                 relay.shutdown().await;
+            })
+            .await;
+        fs::remove_dir_all(root).ok();
+    }
+
+    async fn until_group_text(node: &mut TestNode, text: &str) -> ClientGroupMessage {
+        let ClientEvent::GroupMessage { message } = node
+            .until(|event| {
+                matches!(
+                    event,
+                    ClientEvent::GroupMessage { message }
+                        if message.direction == "in" && message.body == text
+                )
+            })
+            .await
+        else {
+            unreachable!()
+        };
+        message
+    }
+
+    async fn until_group(
+        node: &mut TestNode,
+        predicate: impl Fn(&ClientGroupChat) -> bool,
+    ) -> ClientGroupChat {
+        let ClientEvent::GroupChatsUpdated { groups } = node
+            .until(|event| {
+                matches!(
+                    event,
+                    ClientEvent::GroupChatsUpdated { groups } if groups.iter().any(&predicate)
+                )
+            })
+            .await
+        else {
+            unreachable!()
+        };
+        groups.into_iter().find(|group| predicate(group)).unwrap()
+    }
+
+    /// Un gruppo in cui Bob e Carla non sono contatti tra loro: i messaggi
+    /// passano dal proprietario, arrivano anche a chi era offline, e
+    /// rinomina e uscita raggiungono tutti.
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(windows, ignore = "il teardown libp2p può bloccare l'harness Windows")]
+    async fn group_messages_reach_non_contacts_and_offline_members() {
+        let root = test_root("group");
+        let carla_dir = root.join("carla");
+        let carla_port = available_udp_port();
+        let carla_listen: Multiaddr = format!("/ip4/127.0.0.1/udp/{carla_port}/quic-v1")
+            .parse()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let mut alice =
+                    TestNode::start(loopback_config("Alice", &root.join("alice"), None)).await;
+                let mut bob = TestNode::start(loopback_config("Bob", &root.join("bob"), None)).await;
+                let mut carla = TestNode::start(loopback_config(
+                    "Carla",
+                    &carla_dir,
+                    Some(carla_listen.clone()),
+                ))
+                .await;
+                connect_pair(&mut alice, &mut bob).await;
+                connect_pair(&mut alice, &mut carla).await;
+
+                alice.send(ClientCommand::CreateChatGroup {
+                    name: "Pizza".into(),
+                    members: vec![bob.peer, carla.peer],
+                });
+                let carla_id = carla.peer.to_string();
+                let group = until_group(&mut bob, |group| group.name == "Pizza").await;
+                assert_eq!(group.member_names.get(&carla_id).map(String::as_str), Some("Carla"));
+                until_group(&mut carla, |group| group.name == "Pizza").await;
+                let group_id = group.id.clone();
+
+                // Bob non conosce Carla: le arriva tramite Alice.
+                bob.send(ClientCommand::SendGroupText {
+                    group_id: group_id.clone(),
+                    text: "ciao a tutti".into(),
+                });
+                until_group_text(&mut alice, "ciao a tutti").await;
+                let relayed = until_group_text(&mut carla, "ciao a tutti").await;
+                assert_eq!(relayed.sender_peer_id, bob.peer.to_string());
+
+                // Carla offline: il messaggio la aspetta nella coda di Alice.
+                let carla_peer = carla.peer;
+                carla.shutdown().await;
+                alice
+                    .until(|event| {
+                        matches!(
+                            event,
+                            ClientEvent::ContactUpdated {
+                                contact: ClientContact { online: false, .. }
+                            }
+                        )
+                    })
+                    .await;
+                bob.send(ClientCommand::SendGroupText {
+                    group_id: group_id.clone(),
+                    text: "mentre eri via".into(),
+                });
+                until_group_text(&mut alice, "mentre eri via").await;
+                let mut carla = TestNode::restart(|| {
+                    loopback_config("Carla", &carla_dir, Some(carla_listen.clone()))
+                })
+                .await;
+                assert_eq!(carla.peer, carla_peer);
+                until_group_text(&mut carla, "mentre eri via").await;
+
+                alice.send(ClientCommand::UpdateGroup {
+                    group_id: group_id.clone(),
+                    name: Some("Pizza sabato".into()),
+                    add: Vec::new(),
+                    remove: Vec::new(),
+                });
+                bob.until(|event| {
+                    matches!(
+                        event,
+                        ClientEvent::GroupMessage { message }
+                            if message.kind == "notice" && message.body == "renamed:Pizza sabato"
+                    )
+                })
+                .await;
+
+                carla.send(ClientCommand::LeaveGroup {
+                    group_id: group_id.clone(),
+                });
+                let left = until_group(&mut bob, |group| {
+                    group.id == group_id && !group.members.contains(&carla_id)
+                })
+                .await;
+                assert_eq!(left.members.len(), 2);
+                bob.until(|event| {
+                    matches!(
+                        event,
+                        ClientEvent::GroupMessage { message }
+                            if message.kind == "notice" && message.body == format!("left:{carla_id}:Carla")
+                    )
+                })
+                .await;
+
+                alice.shutdown().await;
+                bob.shutdown().await;
+                carla.shutdown().await;
             })
             .await;
         fs::remove_dir_all(root).ok();

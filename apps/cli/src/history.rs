@@ -136,7 +136,7 @@ pub struct SyncApplyResult {
     pub account_changes: Vec<SyncOperation>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct GroupChatEntry {
     pub id: String,
     pub name: String,
@@ -149,6 +149,10 @@ pub struct GroupChatEntry {
     #[serde(default)]
     pub bans: Vec<GroupBan>,
     pub revision: u64,
+    #[serde(default)]
+    pub member_names: Vec<(String, String)>,
+    #[serde(default)]
+    pub departed: Vec<String>,
 }
 
 impl History {
@@ -2349,10 +2353,8 @@ mod tests {
             name: "Segreto gruppo".into(),
             owner_peer: "owner".into(),
             members: vec!["owner".into(), "alice".into(), "bob".into()],
-            admins: Vec::new(),
-            silenced: Vec::new(),
-            bans: Vec::new(),
             revision: 1,
+            ..GroupChatEntry::default()
         };
         {
             let history = History::open(&path, [11; 32]).unwrap();

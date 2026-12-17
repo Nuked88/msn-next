@@ -137,7 +137,7 @@
 
   type ChatMessage = {
     id: string
-    kind: 'incoming' | 'outgoing' | 'nudge' | 'file'
+    kind: 'incoming' | 'outgoing' | 'nudge' | 'file' | 'notice'
     body: string
     time: string
     mine: boolean
@@ -160,6 +160,7 @@
     admins: string[]
     silenced: string[]
     bans: GroupBan[]
+    memberNames: Record<string, string>
     unread: number
   }
 
@@ -512,6 +513,13 @@
   let pendingGroupCreation = false
   let groupName = ''
   let groupMemberIds: string[] = []
+  /** Il dialogo dei partecipanti aggiunge a un gruppo esistente invece di crearne uno. */
+  let groupAddMode = false
+  let groupPickerQuery = ''
+  let editingGroupName = false
+  let groupNameDraft = ''
+  /** Testo dopo `@` mentre si scrive in un gruppo; null se non si sta menzionando. */
+  let mentionQuery: string | null = null
   let contextPeerId = ''
   let contextGroupId = ''
   let contextX = 0
@@ -717,14 +725,31 @@
   $: chatItems = rosterItems.filter((item) => item.lastMs > 0 || item.unread > 0 || item.key === selectedPeerId || item.key === groupConversationKey(selectedGroupId))
   $: directoryContacts = [...visibleContacts].sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name))
   $: directoryGroups = chatGroups.filter((group) => group.name.toLocaleLowerCase().includes(searchQuery.trim().toLocaleLowerCase()))
+  // Il partecipante che siamo noi: il nostro peer id o quello di un nostro
+  // dispositivo collegato (i gruppi sono condivisi tra i dispositivi).
+  $: activeSelf = activeGroup
+    ? activeGroup.members.find((id) => id === peerId || linkedDevices.some((device) => device.peerId === id)) || ''
+    : peerId
+  $: groupLeft = !!activeGroup && !activeSelf
   $: groupOnline = activeGroup?.members.filter((id) =>
-    id !== peerId
+    id !== activeSelf
     && !memberBan(activeGroup, id)
-    && contacts.some((contact) => contact.peerId === id && contact.secure)
+    && contacts.some((contact) => contact.peerId === id && contact.online)
   ).length || 0
-  $: ready = activeGroup ? groupOnline > 0 : Boolean(activeContact?.online && activeContact?.secure)
+  // Nei gruppi si scrive anche a chi è offline: i messaggi restano in coda.
+  $: ready = activeGroup ? !groupLeft : Boolean(activeContact?.online && activeContact?.secure)
   $: groupCanSend = !activeGroup
-    || (!activeGroup.silenced.includes(peerId) && !memberBan(activeGroup, peerId))
+    || (!groupLeft && !activeGroup.silenced.includes(activeSelf) && !memberBan(activeGroup, activeSelf))
+  $: groupRole = activeGroup && activeSelf
+    ? activeSelf === activeGroup.ownerPeerId ? 'owner' : activeGroup.admins.includes(activeSelf) ? 'admin' : 'member'
+    : ''
+  $: mentionOptions = activeGroup && mentionQuery !== null
+    ? activeGroup.members
+      .filter((id) => id !== activeSelf)
+      .map((id) => ({ id, name: memberName(id) }))
+      .filter((item) => item.name.toLocaleLowerCase().startsWith(mentionQuery!.toLocaleLowerCase()))
+      .slice(0, 6)
+    : []
   // Relay: se il canale diretto col contatto non è pronto ma ho un dispositivo
   // collegato online, posso inviare comunque (verrà inoltrato).
   $: relayAvailable = !activeGroup && Boolean(activeContact) && linkedDevices.some((device) => device.online)
@@ -1159,8 +1184,8 @@
     }
   }
 
-  function notifyTaskbar(conversation: string, title?: string, body?: string) {
-    if (windowFocused || isConversationMuted(conversation)) return
+  function notifyTaskbar(conversation: string, title?: string, body?: string, force = false) {
+    if (windowFocused || (!force && isConversationMuted(conversation))) return
     void appWindow?.requestUserAttention(UserAttentionType.Informational)
     if (title) void osNotify(title, body || '')
   }
@@ -1692,14 +1717,15 @@
         ...conversations,
         [key]: [...(conversations[key] || []), next],
       }
-      if (event.message.direction === 'in' && (!windowFocused || selectedGroupId !== event.message.groupId)) {
+      if (event.message.direction === 'in' && event.message.kind !== 'notice' && (!windowFocused || selectedGroupId !== event.message.groupId)) {
         chatGroups = chatGroups.map((group) => group.id === event.message.groupId
           ? { ...group, unread: group.unread + 1 }
           : group)
         const groupName = chatGroups.find((group) => group.id === event.message.groupId)?.name || $t('notif.newMessage')
         const author = senderName(next)
         const preview = notificationPreview(event.message.kind, event.message.body)
-        notifyTaskbar(groupConversationKey(event.message.groupId), groupName, author ? `${author}: ${preview}` : preview)
+        // Una menzione suona anche se il gruppo è silenziato.
+        notifyTaskbar(groupConversationKey(event.message.groupId), groupName, author ? `${author}: ${preview}` : preview, mentionsMe(event.message.body))
       }
       scrollMessages(next.mine, groupConversationKey(event.message.groupId))
       return
@@ -1793,10 +1819,10 @@
     return {
       id: message.eventId || `${message.timestampMs}-${crypto.randomUUID()}`,
       eventId: message.eventId,
-      kind: message.kind === 'file' ? 'file' : message.direction === 'out' ? 'outgoing' : 'incoming',
+      kind: message.kind === 'notice' ? 'notice' : message.kind === 'file' ? 'file' : message.direction === 'out' ? 'outgoing' : 'incoming',
       body: message.body,
       emoticons: message.emoticons || [],
-      mine: message.direction === 'out',
+      mine: message.kind !== 'notice' && message.direction === 'out',
       senderPeerId: message.senderPeerId,
       attachmentId: message.attachmentId,
       attachmentMime: message.attachmentMime,
@@ -1923,13 +1949,43 @@
   function senderName(message: ChatMessage) {
     if (message.mine) return displayName
     if (!activeGroup) return activeContact?.name || $t('helper.contact')
-    return contacts.find((contact) => contact.peerId === message.senderPeerId)?.name
-      || `${message.senderPeerId?.slice(0, 8) || $t('helper.participant')}…`
+    return knownName(message.senderPeerId || '') || `${message.senderPeerId?.slice(0, 8) || $t('helper.participant')}…`
   }
 
-  function memberName(memberId: string) {
-    if (memberId === peerId) return $t('helper.you', { name: displayName })
-    return contacts.find((contact) => contact.peerId === memberId)?.name || `${memberId.slice(0, 8)}…`
+  /** Nome in rubrica, altrimenti quello indicato dal proprietario del gruppo. */
+  function knownName(memberId: string, fallback = '') {
+    return contacts.find((contact) => contact.peerId === memberId)?.name
+      || activeGroup?.memberNames?.[memberId]
+      || chatGroups.find((group) => group.memberNames?.[memberId])?.memberNames[memberId]
+      || fallback
+  }
+
+  function isMe(memberId: string) {
+    return memberId === peerId || memberId === activeSelf || linkedDevices.some((device) => device.peerId === memberId)
+  }
+
+  function memberName(memberId: string, fallback = '') {
+    if (isMe(memberId)) return $t('helper.you', { name: displayName })
+    return knownName(memberId, fallback) || `${memberId.slice(0, 8)}…`
+  }
+
+  function mentionsMe(text: string) {
+    const name = displayName.trim().toLocaleLowerCase()
+    return !!name && text.toLocaleLowerCase().includes(`@${name}`)
+  }
+
+  /** Testo di un avviso del gruppo (`tipo:valore`, vedi il core). */
+  function noticeText(message: ChatMessage) {
+    const [type, ...rest] = message.body.split(':')
+    const actor = isMe(message.senderPeerId || '') ? $t('notice.you') : knownName(message.senderPeerId || '', $t('helper.participant'))
+    // Con "tu" come soggetto il verbo cambia: chiavi `...You` dedicate.
+    const byMe = isMe(message.senderPeerId || '')
+    if (type === 'created' || type === 'renamed') return $t(`notice.${type}${byMe ? 'You' : ''}`, { actor, name: rest.join(':') })
+    const target = rest[0] || ''
+    const aboutMe = isMe(target)
+    const name = aboutMe ? $t('notice.youLower') : knownName(target, rest.slice(1).join(':') || `${target.slice(0, 8)}…`)
+    if (aboutMe && (type === 'left' || type === 'owner' || type === 'admin')) return $t(`notice.${type}Self`)
+    return $t(`notice.${type}${byMe && (type === 'added' || type === 'removed') ? 'You' : ''}`, { actor, name })
   }
 
   function memberBan(group: GroupChat, memberId: string) {
@@ -1944,9 +2000,13 @@
   }
 
   function canModerateMember(group: GroupChat, memberId: string) {
-    if (memberId === peerId || memberId === group.ownerPeerId) return false
-    if (peerId === group.ownerPeerId) return true
-    return group.admins.includes(peerId) && !group.admins.includes(memberId)
+    if (!activeSelf || isMe(memberId) || memberId === group.ownerPeerId) return false
+    if (activeSelf === group.ownerPeerId) return true
+    return group.admins.includes(activeSelf) && !group.admins.includes(memberId)
+  }
+
+  function memberOnline(memberId: string) {
+    return isMe(memberId) ? running : contacts.some((contact) => contact.peerId === memberId && contact.online)
   }
 
   function banLabel(ban: GroupBan) {
@@ -2012,6 +2072,17 @@
 
   async function moderateGroup(memberId: string, value: string) {
     if (!selectedGroupId || !value) return
+    if (value === 'remove') {
+      if (!await askConfirm({
+        title: $t('confirm.removeMember', { name: memberName(memberId) }),
+        body: $t('confirm.removeMemberBody'),
+        confirmLabel: $t('confirm.remove'),
+        danger: true,
+      })) return
+      await invoke('node_update_group', { groupId: selectedGroupId, name: null, add: [], remove: [memberId] })
+        .catch((error) => showToast(String(error)))
+      return
+    }
     const [action, duration] = value.split(':')
     if (action === 'permaBan' && !await askConfirm({
       title: $t('confirm.permaBan', { name: memberName(memberId) }),
@@ -2050,6 +2121,7 @@
 
   function messagePreview(last: ChatMessage | undefined, group: boolean): string {
     if (!last) return ''
+    if (last.kind === 'notice') return noticeText(last)
     const prefix = last.mine ? `${$t('roster.you')}: ` : group && last.senderPeerId ? `${memberName(last.senderPeerId)}: ` : ''
     if (last.deleted) return prefix + (last.mine ? $t('msg.deletedByYou') : $t('msg.deletedMessage'))
     if (last.kind === 'nudge') return $t('subtitle.nudge')
@@ -2148,6 +2220,30 @@
   // tocco) e il cursore vive in `savedCaret`.
   let savedCaret: [number, number] | null = null
   const emojiPanelMode = () => isMobile && emojiOpen
+
+  function updateMentionQuery() {
+    if (!activeGroup || !messageEditor) {
+      mentionQuery = null
+      return
+    }
+    const caret = messageEditor.selectionStart ?? messageText.length
+    const match = /(?:^|\s)@([^\s@]{0,32})$/.exec(messageText.slice(0, caret))
+    mentionQuery = match ? match[1] : null
+  }
+
+  /** Sostituisce `@parziale` prima del cursore con `@Nome `. */
+  function insertMention(memberId: string) {
+    if (!messageEditor) return
+    const name = knownName(memberId) || memberId.slice(0, 8)
+    const caret = messageEditor.selectionStart ?? messageText.length
+    const before = messageText.slice(0, caret).replace(/@[^\s@]*$/, '')
+    const after = messageText.slice(caret)
+    const inserted = `@${name} `
+    messageEditor.focus()
+    setDraft(before + inserted + after, before.length + inserted.length)
+    messageEditor.setSelectionRange(before.length + inserted.length, before.length + inserted.length)
+    mentionQuery = null
+  }
 
   function draftSelection(): [number, number] {
     const length = messageText.length
@@ -2261,6 +2357,7 @@
     if (!messageEditor) return
     messageText = messageEditor.value.slice(0, MAX_DRAFT)
     resizeEditor()
+    updateMentionQuery()
     const inputType = event instanceof InputEvent ? event.inputType : ''
     if (inputType === 'insertText' && !composing && !(event as InputEvent).isComposing) convertTypedShortcut()
   }
@@ -2392,7 +2489,8 @@
   }
 
   async function sendMessage() {
-    const text = messageText.trim().replace(/\s*\n+\s*/g, ' ')
+    // Gli a capo restano: servono a liste e blocchi markdown.
+    const text = messageText.trim()
     if (!text || !canSend || (!selectedPeerId && !selectedGroupId)) return
     // Stesso limite del protocollo (MAX_TEXT_BYTES): il testo resta nel
     // composer così l'utente può accorciarlo.
@@ -2506,7 +2604,47 @@
   function openGroupCreation() {
     groupName = ''
     groupMemberIds = []
+    groupAddMode = false
+    groupPickerQuery = ''
     groupCreateOpen = true
+  }
+
+  function openGroupAdd() {
+    groupMemberIds = []
+    groupAddMode = true
+    groupPickerQuery = ''
+    groupCreateOpen = true
+  }
+
+  async function addGroupMembers() {
+    if (!selectedGroupId || !groupMemberIds.length) return
+    try {
+      await invoke('node_update_group', { groupId: selectedGroupId, name: null, add: groupMemberIds, remove: [] })
+      groupCreateOpen = false
+      showToast($t('toast.membersAdded', { count: groupMemberIds.length }))
+    } catch (error) {
+      showToast(String(error))
+    }
+  }
+
+  async function renameGroup() {
+    const name = groupNameDraft.trim()
+    editingGroupName = false
+    if (!selectedGroupId || !name || name === activeGroup?.name) return
+    await invoke('node_update_group', { groupId: selectedGroupId, name, add: [], remove: [] })
+      .catch((error) => showToast(String(error)))
+  }
+
+  async function leaveGroup(id = selectedGroupId) {
+    const group = chatGroups.find((item) => item.id === id)
+    if (!group || !await askConfirm({
+      title: $t('confirm.leaveGroupTitle', { name: group.name }),
+      body: group.ownerPeerId === group.members.find(isMe) && group.members.length > 1 ? $t('confirm.leaveGroupOwnerBody') : $t('confirm.leaveGroupBody'),
+      confirmLabel: $t('confirm.leave'),
+      danger: true,
+    })) return
+    closeContextMenu()
+    await invoke('node_leave_group', { groupId: id }).catch((error) => showToast(String(error)))
   }
 
   function toggleGroupMember(peerId: string) {
@@ -3451,7 +3589,7 @@
           <span>
             <strong>{activeGroup?.name || activeContact?.name || 'msnnext'}</strong>
             <small>
-              {activeGroup ? $t('conv.groupConnected', { count: groupOnline }) : ready ? $t('conv.availableProtected') : activeContact?.online ? $t('conv.preparing') : activeContact ? $t('conv.offline') : $t('conv.choose')}
+              {activeGroup ? (groupLeft ? $t('conv.groupLeft') : $t('conv.groupStatus', { count: activeGroup.members.length, online: groupOnline })) : ready ? $t('conv.availableProtected') : activeContact?.online ? $t('conv.preparing') : activeContact ? $t('conv.offline') : $t('conv.choose')}
             </small>
           </span>
           </button>
@@ -3511,17 +3649,19 @@
               {#if message.timestampMs && (!prev || !sameDay(prev.timestampMs, message.timestampMs))}
                 <div class="day-separator"><span>{dayLabel(message.timestampMs)}</span></div>
               {/if}
-              {#if message.kind === 'nudge'}
+              {#if message.kind === 'notice'}
+                <div class="group-notice"><span>{noticeText(message)}</span></div>
+              {:else if message.kind === 'nudge'}
                 <div class="nudge-message" class:mine={message.mine}>
                   <span><Zap size={16} /></span>
                   <p><strong>{message.mine ? $t('msg.youNudged') : $t('msg.contactNudged', { name: activeContact?.name || $t('msg.aContact') })}</strong><small>{$t('msg.nudgeShake')}</small></p>
                   <time>{message.time}</time>
                 </div>
               {:else}
-                {@const sameSender = !!prev && prev.kind !== 'nudge' && prev.mine === message.mine && (prev.senderPeerId || '') === (message.senderPeerId || '') && sameDay(prev.timestampMs, message.timestampMs)}
+                {@const sameSender = !!prev && prev.kind !== 'nudge' && prev.kind !== 'notice' && prev.mine === message.mine && (prev.senderPeerId || '') === (message.senderPeerId || '') && sameDay(prev.timestampMs, message.timestampMs)}
                 {@const next = messages[index + 1]}
-                {@const lastOfRun = !next || next.kind === 'nudge' || next.mine !== message.mine || (next.senderPeerId || '') !== (message.senderPeerId || '') || !sameDay(next.timestampMs, message.timestampMs)}
-                <article class:mine={message.mine} class:file-message={message.kind === 'file'} class:deleted={message.deleted} class:continued={sameSender} class:last-of-run={lastOfRun} class="message-line" oncontextmenu={(event) => openMessageMenu(event, message)}>
+                {@const lastOfRun = !next || next.kind === 'nudge' || next.kind === 'notice' || next.mine !== message.mine || (next.senderPeerId || '') !== (message.senderPeerId || '') || !sameDay(next.timestampMs, message.timestampMs)}
+                <article class:mine={message.mine} class:file-message={message.kind === 'file'} class:deleted={message.deleted} class:continued={sameSender} class:last-of-run={lastOfRun} class:mentioned={!!activeGroup && !message.mine && !message.deleted && message.kind !== 'file' && mentionsMe(message.body)} class="message-line" oncontextmenu={(event) => openMessageMenu(event, message)}>
                   {#if activeGroup && !message.mine && !sameSender}<strong class="message-sender" style={hue(message.senderPeerId)}>{senderName(message)}</strong>{/if}
                   <div class="bubble">
                     {#if message.deleted}
@@ -3572,9 +3712,17 @@
                   <button type="submit" class="primary-button">{$t('details.save')}</button>
                   <button type="button" class="secondary-button" onclick={() => { editingContactName = false; contactName = activeContact?.name || '' }}>{$t('settings.footer.cancel')}</button>
                 </form>
+              {:else if activeGroup && editingGroupName}
+                <form class="detail-name-edit" onsubmit={(event) => { event.preventDefault(); void renameGroup() }}>
+                  <!-- svelte-ignore a11y_autofocus -->
+                  <input bind:value={groupNameDraft} maxlength="64" placeholder={activeGroup.name} aria-label={$t('details.groupName')} autofocus={!isMobile} />
+                  <button type="submit" class="primary-button">{$t('details.save')}</button>
+                  <button type="button" class="secondary-button" onclick={() => editingGroupName = false}>{$t('settings.footer.cancel')}</button>
+                </form>
               {:else}
                 <strong class="detail-name">
                   {activeGroup?.name || activeContact?.name}
+                  {#if activeGroup && (groupRole === 'owner' || groupRole === 'admin')}<button class="detail-name-pencil" aria-label={$t('details.renameGroup')} title={$t('details.renameGroup')} onclick={() => { groupNameDraft = activeGroup?.name || ''; editingGroupName = true }}><Pencil size={14} /></button>{/if}
                   {#if activeContact && contactBots[activeContact.peerId]}<span class="bot-badge" title={$t('contact.botHint')}>{$t('contact.bot')}</span>{/if}
                   {#if activeContact}<button class="detail-name-pencil" aria-label={$t('details.rename')} title={$t('details.rename')} onclick={() => { contactName = activeContact?.name || ''; editingContactName = true }}><Pencil size={14} /></button>{/if}
                 </strong>
@@ -3599,6 +3747,28 @@
                     <button onclick={() => { profileMuteMenu = false; void muteConversation(muteKey, 28800000) }}>{$t('details.mute8h')}</button>
                     <button onclick={() => { profileMuteMenu = false; void muteConversation(muteKey, null) }}>{$t('details.muteAlways')}</button>
                   </div>
+                {/if}
+              {/if}
+              {#if activeGroup}
+                {@const muteKey = groupConversationKey(activeGroup.id)}
+                <div class="detail-actions">
+                  {#if groupRole === 'owner'}
+                    <button onclick={openGroupAdd} disabled={activeGroup.members.length >= 32}><span><UserRoundPlus size={18} /></span>{$t('details.addMembers')}</button>
+                  {/if}
+                  {#if isConversationMuted(muteKey)}
+                    <button class="on" onclick={() => unmuteConversation(muteKey)}><span><BellOff size={18} /></span>{$t('details.unmuteNotif')}</button>
+                  {:else}
+                    <button onclick={() => profileMuteMenu = !profileMuteMenu}><span><Bell size={18} /></span>{$t('details.muteNotif')}</button>
+                  {/if}
+                  <button onclick={() => document.querySelector('.detail-files')?.scrollIntoView({ behavior: 'smooth' })} disabled={!sharedFiles.length}><span><Paperclip size={18} /></span>{sharedFiles.length ? `${$t('details.files')} · ${sharedFiles.length}` : $t('details.files')}</button>
+                </div>
+                {#if profileMuteMenu}
+                  <div class="detail-mute-options">
+                    <button onclick={() => { profileMuteMenu = false; void muteConversation(muteKey, 3600000) }}>{$t('details.mute1h')}</button>
+                    <button onclick={() => { profileMuteMenu = false; void muteConversation(muteKey, 28800000) }}>{$t('details.mute8h')}</button>
+                    <button onclick={() => { profileMuteMenu = false; void muteConversation(muteKey, null) }}>{$t('details.muteAlways')}</button>
+                  </div>
+                  <p class="detail-mute-hint">{$t('details.mentionHint')}</p>
                 {/if}
               {/if}
             </div>
@@ -3636,24 +3806,32 @@
               </section>
             {/if}
             {#if activeGroup}
+              {#if groupLeft}
+                <p class="group-left-note">{$t('details.groupLeftNote')}</p>
+              {/if}
               <section class="detail-section group-management">
-                <h3>{$t('details.participantsTitle')}</h3>
+                <h3>{$t('details.participantsCount', { count: activeGroup.members.length })}</h3>
                 <ul>
-                  {#each activeGroup.members as member}
+                  {#each [...activeGroup.members].sort((a, b) => Number(isMe(b)) - Number(isMe(a)) || Number(b === activeGroup.ownerPeerId) - Number(a === activeGroup.ownerPeerId) || memberName(a).localeCompare(memberName(b))) as member (member)}
                     {@const ban = memberBan(activeGroup, member)}
                     <li class="group-member-row">
+                      <span class="avatar-shell small group-member-avatar" style={hue(member)}>
+                        {#if contactAvatars[member]}<img src={contactAvatars[member]} alt="" />{:else}<span>{(isMe(member) ? displayName : knownName(member, '?')).slice(0, 1).toUpperCase()}</span>{/if}
+                        <i class:online={memberOnline(member)}></i>
+                      </span>
                       <span class="group-member-copy">
                         <strong>{memberName(member)}</strong>
                         <small>
-                          <b>{memberRole(activeGroup, member)}</b>
+                          {#if member === activeGroup.ownerPeerId || activeGroup.admins.includes(member)}<b>{memberRole(activeGroup, member)}</b>{/if}
+                          {#if !isMe(member) && !contacts.some((contact) => contact.peerId === member)}<i>{$t('details.notInContacts')}</i>{/if}
                           {#if activeGroup.silenced.includes(member)}<i>{$t('details.muted')}</i>{/if}
                           {#if ban}<i class="ban-status">{banLabel(ban)}</i>{/if}
                         </small>
                       </span>
                       {#if canModerateMember(activeGroup, member)}
-                        <select aria-label={$t('details.manage', { name: memberName(member) })} value="" onchange={(event) => moderateGroup(member, event.currentTarget.value)}>
+                        <select aria-label={$t('details.manage', { name: memberName(member) })} value="" onchange={(event) => { const value = event.currentTarget.value; event.currentTarget.value = ''; void moderateGroup(member, value) }}>
                           <option value="">{$t('details.manageOpt')}</option>
-                          {#if peerId === activeGroup.ownerPeerId}
+                          {#if activeSelf === activeGroup.ownerPeerId}
                             <option value={activeGroup.admins.includes(member) ? 'member' : 'admin'}>{activeGroup.admins.includes(member) ? $t('details.makeMember') : $t('details.makeAdmin')}</option>
                           {/if}
                           {#if !activeGroup.admins.includes(member)}
@@ -3667,13 +3845,35 @@
                               <option value="permaBan">{$t('details.banPerma')}</option>
                             {/if}
                           {/if}
+                          {#if activeSelf === activeGroup.ownerPeerId}
+                            <option value="remove">{$t('details.removeMember')}</option>
+                          {/if}
                         </select>
                       {/if}
                     </li>
                   {/each}
                 </ul>
-                <button onclick={clearGroupConversation}><Trash2 size={14} /> {$t('details.deleteHistory')}</button>
-                <button class="danger-button" onclick={deleteChatGroup}><Trash2 size={14} /> {$t('details.removeGroup')}</button>
+              </section>
+            {/if}
+            {#if activeGroup && sharedFiles.length}
+              <section class="detail-section detail-files">
+                <h3>{$t('details.sharedFiles')}</h3>
+                {#each sharedFiles.slice(0, 8) as file (file.id)}
+                  <button class="detail-file" onclick={() => openAttachment(file)}>
+                    {#if file.attachmentId && attachmentPreviews[file.attachmentId]}<img src={attachmentPreviews[file.attachmentId]} alt="" />{:else}<span><Paperclip size={15} /></span>{/if}
+                    <span><strong>{file.body}</strong><small>{file.mine ? $t('details.fileSent') : $t('details.fileReceived')} · {file.timestampMs ? shortTime(file.timestampMs) : file.time}</small></span>
+                  </button>
+                {/each}
+              </section>
+            {/if}
+            {#if activeGroup}
+              <section class="detail-section detail-danger">
+                <button onclick={clearGroupConversation}><Trash2 size={16} />{$t('details.deleteHistory')}</button>
+                {#if groupLeft}
+                  <button class="danger" onclick={deleteChatGroup}><Trash2 size={16} />{$t('details.removeGroup')}</button>
+                {:else}
+                  <button class="danger" onclick={() => leaveGroup()}><LogOut size={16} />{$t('details.leaveGroup')}</button>
+                {/if}
               </section>
             {/if}
           </aside>
@@ -3681,6 +3881,17 @@
       </div>
 
       <footer class="composer-wrap">
+        {#if mentionOptions.length}
+          <div class="mention-menu" role="listbox" aria-label={$t('composer.mention')}>
+            {#each mentionOptions as option (option.id)}
+              <!-- mousedown senza fuoco: la tastiera resta aperta su mobile -->
+              <button role="option" aria-selected="false" onmousedown={(event) => event.preventDefault()} onpointerdown={(event) => event.preventDefault()} onclick={() => insertMention(option.id)}>
+                <span class="avatar-shell mini" style={hue(option.id)}>{#if contactAvatars[option.id]}<img src={contactAvatars[option.id]} alt="" />{:else}<span>{option.name.slice(0, 1).toUpperCase()}</span>{/if}</span>
+                {option.name}
+              </button>
+            {/each}
+          </div>
+        {/if}
         {#if emojiOpen}
           <!-- svelte-ignore a11y_no_static_element_interactions -- blocca solo il furto del fuoco al campo -->
           <div class="emoji-picker" class:emoji-panel={isMobile} onmousedown={(event) => { if ((event.target as HTMLElement).closest('.emoji-grid, .emoji-panel-keys')) event.preventDefault() }}>
@@ -3762,20 +3973,29 @@
               disabled={!canSend}
               enterkeyhint="send"
               aria-label={$t('composer.message')}
-              placeholder={!groupCanSend ? $t('composer.cantWrite') : ready ? $t('composer.writeTo', { name: activeGroup?.name || activeContact?.name || '' }) : relayAvailable ? $t('composer.relayHint') : activeGroup ? $t('composer.noParticipants') : activeContact ? $t('composer.contactUnavailable') : $t('composer.chooseConv')}
+              placeholder={groupLeft ? $t('composer.leftGroup') : !groupCanSend ? $t('composer.cantWrite') : ready ? $t('composer.writeTo', { name: activeGroup?.name || activeContact?.name || '' }) : relayAvailable ? $t('composer.relayHint') : activeGroup ? $t('composer.noParticipants') : activeContact ? $t('composer.contactUnavailable') : $t('composer.chooseConv')}
               oninput={syncDraft}
               onfocus={() => { if (isMobile && emojiOpen) emojiOpen = false }}
               oncompositionstart={() => composing = true}
               oncompositionend={() => { composing = false; syncDraft() }}
               onkeydown={(event) => {
                 // Invio spedisce, Maiusc+Invio va a capo (lo fa la textarea).
+                if (mentionOptions.length && (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey))) {
+                  event.preventDefault()
+                  insertMention(mentionOptions[0].id)
+                  return
+                }
+                if (event.key === 'Escape' && mentionQuery !== null) {
+                  mentionQuery = null
+                  return
+                }
                 if (event.key === 'Enter' && !event.shiftKey && !composing && !event.isComposing) {
                   event.preventDefault()
                   void sendMessage()
                 }
               }}
             ></textarea>
-            <button type="button" class="composer-tool nudge-tool" disabled={!ready || !!activeGroup} aria-label={$t('composer.nudge')} title={$t('composer.nudge')} onclick={sendNudge}><Zap size={19} /></button>
+            {#if !activeGroup}<button type="button" class="composer-tool nudge-tool" disabled={!ready} aria-label={$t('composer.nudge')} title={$t('composer.nudge')} onclick={sendNudge}><Zap size={19} /></button>{/if}
             <button type="button" class="composer-tool" disabled={!canSend || fileSending} aria-label={$t('composer.sendFile')} title={$t('composer.sendFile')} onclick={chooseFile}><Paperclip size={19} /></button>
           </div>
           <!-- mousedown/pointerdown senza fuoco: su mobile il campo resta attivo
@@ -3832,6 +4052,14 @@
     {#if contextPeerId}
     <div class="menu-separator" role="separator"></div>
     <button role="menuitem" class="danger-item" onclick={() => { selectContact(contextPeerId); closeContextMenu(); void deleteContact() }}>{$t('ctx.deleteContact')}</button>
+    {/if}
+    {#if contextGroupId}
+      {@const contextGroup = chatGroups.find((group) => group.id === contextGroupId)}
+      <div class="menu-separator" role="separator"></div>
+      <button role="menuitem" onclick={() => { const id = contextGroupId; closeContextMenu(); selectGroup(id); detailsOpen = true }}>{$t('ctx.groupDetails')}</button>
+      {#if contextGroup && contextGroup.members.some((id) => isMe(id))}
+        <button role="menuitem" class="danger-item" onclick={() => { const id = contextGroupId; closeContextMenu(); void leaveGroup(id) }}>{$t('ctx.leaveGroup')}</button>
+      {/if}
     {/if}
   </div>
 {/if}
@@ -3962,24 +4190,47 @@
 {/if}
 
 {#if groupCreateOpen}
+  {@const pickable = contacts
+    .filter((contact) => !groupAddMode || !activeGroup?.members.includes(contact.peerId))
+    .filter((contact) => contact.name.toLocaleLowerCase().includes(groupPickerQuery.trim().toLocaleLowerCase()))
+    .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name))}
   <div class="modal-backdrop">
     <div class="modal group-create-modal" role="dialog" aria-modal="true" aria-labelledby="group-create-title">
       <button class="modal-close" aria-label={$t('window.close')} onclick={() => groupCreateOpen = false}><X size={18} /></button>
       <div class="modal-heading">
-        <span><UsersRound size={23} /></span>
-        <div><p class="step-label">{$t('group.step')}</p><h2 id="group-create-title">{$t('group.title')}</h2></div>
+        <span>{#if groupAddMode}<UserRoundPlus size={23} />{:else}<UsersRound size={23} />{/if}</span>
+        <div><p class="step-label">{groupAddMode ? activeGroup?.name : $t('group.step')}</p><h2 id="group-create-title">{groupAddMode ? $t('group.addTitle') : $t('group.title')}</h2></div>
       </div>
-      <label>{$t('group.name')}<input bind:value={groupName} maxlength="64" placeholder={$t('group.namePlaceholder')} /></label>
+      {#if !groupAddMode}
+        <label>{$t('group.name')}<input bind:value={groupName} maxlength="64" placeholder={$t('group.namePlaceholder')} /></label>
+      {/if}
+      {#if groupMemberIds.length}
+        <div class="group-picked">
+          {#each groupMemberIds as id (id)}
+            <button type="button" onclick={() => toggleGroupMember(id)} title={$t('group.unpick')}>{contacts.find((contact) => contact.peerId === id)?.name || id.slice(0, 8)} <X size={12} /></button>
+          {/each}
+        </div>
+      {/if}
       <fieldset class="group-member-picker">
-        <legend>{$t('group.pickPeople')}</legend>
-        {#each contacts as contact (contact.peerId)}
+        <legend>{groupAddMode ? $t('group.pickToAdd') : $t('group.pickPeople')}</legend>
+        {#if contacts.length > 6}
+          <input class="group-picker-search" type="search" bind:value={groupPickerQuery} placeholder={$t('group.searchPeople')} aria-label={$t('group.searchPeople')} />
+        {/if}
+        {#each pickable as contact (contact.peerId)}
           <label>
             <input type="checkbox" checked={groupMemberIds.includes(contact.peerId)} onchange={() => toggleGroupMember(contact.peerId)} />
-            <span><strong>{contact.name}</strong><small>{contact.secure ? $t('group.onlineProtected') : contact.online ? $t('group.connecting') : $t('group.offline')}</small></span>
+            <span class="avatar-shell small" style={hue(contact.peerId)}>{#if contactAvatars[contact.peerId]}<img src={contactAvatars[contact.peerId]} alt="" />{:else}<span>{contact.name.slice(0, 1).toUpperCase()}</span>{/if}<i class:online={contact.online}></i></span>
+            <span><strong>{contact.name}</strong><small>{contact.online ? $t('group.online') : $t('group.offlineQueued')}</small></span>
           </label>
+        {:else}
+          <p class="group-picker-empty">{groupAddMode ? $t('group.allAdded') : $t('group.noContacts')}</p>
         {/each}
       </fieldset>
-      <button class="primary-button wide" disabled={!groupName.trim() || groupMemberIds.length < 2 || pendingGroupCreation} onclick={createChatGroup}>{pendingGroupCreation ? $t('group.creating') : $t('group.createWith', { count: groupMemberIds.length + 1 })}</button>
+      {#if groupAddMode}
+        <button class="primary-button wide" disabled={!groupMemberIds.length} onclick={addGroupMembers}>{$t('group.addCount', { count: groupMemberIds.length })}</button>
+      {:else}
+        <button class="primary-button wide" disabled={!groupName.trim() || groupMemberIds.length < 2 || pendingGroupCreation} onclick={createChatGroup}>{pendingGroupCreation ? $t('group.creating') : groupMemberIds.length < 2 ? $t('group.pickAtLeast') : $t('group.createWith', { count: groupMemberIds.length + 1 })}</button>
+      {/if}
     </div>
   </div>
 {/if}
