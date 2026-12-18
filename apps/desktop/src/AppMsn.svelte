@@ -490,6 +490,20 @@
   let previewReceivedImages = false
   let nudgeSound = true
   let fontScale = 125
+  // Valori del profilo all'apertura delle impostazioni: chiudendo senza
+  // salvare (Annulla, X, altra scheda) tornano com'erano, invece di restare
+  // modificati a schermo ma non salvati.
+  type SavedSettings = { displayName: string; relayAddress: string; previewSentImages: boolean; previewReceivedImages: boolean; nudgeSound: boolean; fontScale: number; startMinimized: boolean }
+  let settingsSnapshot: SavedSettings | null = null
+  function snapshotSettings() {
+    settingsSnapshot = { displayName, relayAddress, previewSentImages, previewReceivedImages, nudgeSound, fontScale, startMinimized }
+  }
+  function restoreSettings() {
+    const saved = settingsSnapshot
+    settingsSnapshot = null
+    if (!saved) return
+    ;({ displayName, relayAddress, previewSentImages, previewReceivedImages, nudgeSound, fontScale, startMinimized } = saved)
+  }
   let connectOpen = false
   let detailsOpen = false
   let emojiOpen = false
@@ -692,8 +706,9 @@
   $: activeGroup = chatGroups.find((group) => group.id === selectedGroupId)
   $: conversationKey = selectedGroupId ? `group:${selectedGroupId}` : selectedPeerId
   $: messages = conversationKey ? conversations[conversationKey] || [] : []
-  // Chat non ancora caricata: niente schermata "nessun messaggio" nel frattempo.
-  $: conversationLoading = !!conversationKey && !(conversationKey in conversations)
+  // Solo queste sezioni hanno campi che si salvano con "Salva modifiche";
+  // le altre si applicano subito.
+  $: settingsNeedSave = settingsSection === 'profile' || settingsSection === 'appearance' || settingsSection === 'network'
   // Il nodo manda gli ultimi HISTORY_PAGE messaggi per chat; i precedenti
   // arrivano a pagine quando l'utente li chiede.
   const HISTORY_PAGE = 100
@@ -735,6 +750,7 @@
     return items.filter((item) => rosterFilter !== 'unread' || item.unread > 0).sort((a, b) => b.lastMs - a.lastMs || Number(b.online) - Number(a.online) || a.name.localeCompare(b.name))
   })()
   $: if (!profileOpen && view === 'settings') view = listView
+  $: if (!profileOpen && settingsSnapshot) restoreSettings()
   $: sharedFiles = messages.filter((message) => message.kind === 'file' && !message.deleted && message.attachmentId).reverse()
   $: if (!detailsOpen) { editingContactName = false; profileMuteMenu = false }
   $: chatItems = !rosterLoaded ? [] : rosterItems.filter((item) => item.lastMs > 0 || item.unread > 0 || item.key === selectedPeerId || item.key === groupConversationKey(selectedGroupId))
@@ -963,6 +979,7 @@
 
   function openSettings(section: SettingsSection = 'profile') {
     settingsSection = section
+    if (!profileOpen) snapshotSettings()
     profileOpen = true
     view = 'settings'
     settingsListOpen = false
@@ -2047,6 +2064,11 @@
     return isMe(memberId) ? running : contacts.some((contact) => contact.peerId === memberId && contact.online)
   }
 
+  function memberStatus(memberId: string) {
+    if (!memberOnline(memberId)) return 'offline'
+    return isMe(memberId) ? presenceStatus : contactStatuses[memberId] || 'online'
+  }
+
   function banLabel(ban: GroupBan) {
     if (ban.expiresAtMs === null) return $t('ban.permanent')
     return $t('ban.until', { date: new Date(ban.expiresAtMs).toLocaleString($locale) })
@@ -2864,6 +2886,7 @@
       displayName = profile.name
       avatarDataUrl = profile.avatarDataUrl || ''
       localStorage.setItem('msnnext-name', profile.name)
+      if (profileOpen) snapshotSettings()
       if (closeAfterSave) profileOpen = false
       showToast(closeAfterSave ? $t('toast.settingsSaved') : $t('toast.avatarUpdated'))
     } catch (error) {
@@ -3335,7 +3358,27 @@
     messageMenu = {
       message,
       x: Math.min(event.clientX, window.innerWidth - 230),
-      y: Math.min(event.clientY, window.innerHeight - (canDeleteForEveryone(message) ? 90 : 55)),
+      y: Math.min(event.clientY, window.innerHeight - 20 - 35 * (1 + Number(canDeleteForEveryone(message)) + Number(canCopyMessage(message)))),
+    }
+  }
+
+  // Nel campo di scrittura un nome lungo verrebbe tagliato a metà parola:
+  // basta il primo nome.
+  function composerName(name: string) {
+    return name.length > 18 ? name.split(/\s+/)[0] : name
+  }
+
+  function canCopyMessage(message: ChatMessage) {
+    return (message.kind === 'incoming' || message.kind === 'outgoing') && !!message.body.trim()
+  }
+
+  async function copyMessageText(message: ChatMessage) {
+    closeMessageMenu()
+    try {
+      await navigator.clipboard.writeText(message.body)
+      showToast($t('msg.copied'))
+    } catch (error) {
+      showToast(String(error))
     }
   }
 
@@ -3690,12 +3733,12 @@
           <button class="conversation-person-open" disabled={!activeContact && !activeGroup} title={$t('conv.details')} onclick={openConversationDetails}>
           <div class="avatar-shell large" class:group-avatar={!!activeGroup} style={hue(activeGroup?.id || activeContact?.peerId)}>
             {#if activeGroup}<UsersRound size={20} />{:else if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase() || '?'}</span>{/if}
-            {#if activeContact}<i class:online={activeContact.online}></i>{/if}
+            {#if activeContact}<i class:online={activeContact.online} data-status={activeContact?.online ? (contactStatuses[activeContact.peerId] || 'online') : 'offline'}></i>{/if}
           </div>
           <span>
             <strong>{activeGroup?.name || activeContact?.name || 'msnnext'}</strong>
             <small>
-              {activeGroup ? (groupLeft ? $t('conv.groupLeft') : $t('conv.groupStatus', { count: activeGroup.members.length, online: groupOnline })) : ready ? $t('conv.availableProtected') : activeContact?.online ? $t('conv.preparing') : activeContact ? $t('conv.offline') : $t('conv.choose')}
+              {activeGroup ? (groupLeft ? $t('conv.groupLeft') : $t('conv.groupStatus', { count: activeGroup.members.length, online: groupOnline })) : ready ? $t('conv.statusProtected', { status: $t(`status.${(activeContact && contactStatuses[activeContact.peerId]) || 'online'}`) }) : activeContact?.online ? $t('conv.preparing') : activeContact ? $t('conv.offline') : $t('conv.choose')}
             </small>
           </span>
           </button>
@@ -3738,12 +3781,10 @@
                 </button>
               {/if}
             </div>
-          {:else if conversationLoading}
-            <div class="conversation-loading" aria-busy="true"></div>
           {:else if messages.length === 0}
             <div class="conversation-empty">
               <div class="avatar-shell hero-avatar" class:group-avatar={!!activeGroup} style={hue(activeGroup?.id || activeContact?.peerId)}>
-                {#if activeGroup}<UsersRound size={30} />{:else}{#if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase()}</span>{/if}<i class:online={activeContact?.online}></i>{/if}
+                {#if activeGroup}<UsersRound size={30} />{:else}{#if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase()}</span>{/if}<i class:online={activeContact?.online} data-status={activeContact?.online ? (contactStatuses[activeContact.peerId] || 'online') : 'offline'}></i>{/if}
               </div>
               <h2>{activeGroup?.name || activeContact?.name}{#if activeContact && contactBots[activeContact.peerId]}<span class="bot-badge" title={$t('contact.botHint')}>{$t('contact.bot')}</span>{/if}</h2>
               <p>{activeGroup ? (ready ? $t('convEmpty.groupReady') : $t('convEmpty.groupWait')) : ready ? $t('convEmpty.ready') : $t('convEmpty.offline')}</p>
@@ -3927,7 +3968,7 @@
                     <li class="group-member-row">
                       <span class="avatar-shell small group-member-avatar" style={hue(member)}>
                         {#if contactAvatars[member]}<img src={contactAvatars[member]} alt="" />{:else}<span>{(isMe(member) ? displayName : knownName(member, '?')).slice(0, 1).toUpperCase()}</span>{/if}
-                        <i class:online={memberOnline(member)}></i>
+                        <i class:online={memberOnline(member)} data-status={memberStatus(member)}></i>
                       </span>
                       <span class="group-member-copy">
                         <strong>{memberName(member)}</strong>
@@ -4083,7 +4124,7 @@
               disabled={!canSend}
               enterkeyhint="send"
               aria-label={$t('composer.message')}
-              placeholder={groupLeft ? $t('composer.leftGroup') : !groupCanSend ? $t('composer.cantWrite') : ready ? $t('composer.writeTo', { name: activeGroup?.name || activeContact?.name || '' }) : relayAvailable ? $t('composer.relayHint') : activeGroup ? $t('composer.noParticipants') : activeContact ? $t('composer.contactUnavailable') : $t('composer.chooseConv')}
+              placeholder={groupLeft ? $t('composer.leftGroup') : !groupCanSend ? $t('composer.cantWrite') : ready ? $t('composer.writeTo', { name: composerName(activeGroup?.name || activeContact?.name || '') }) : relayAvailable ? $t('composer.relayHint') : activeGroup ? $t('composer.noParticipants') : activeContact ? $t('composer.contactUnavailable') : $t('composer.chooseConv')}
               oninput={syncDraft}
               onfocus={() => { if (isMobile && emojiOpen) startEmojiPanelClose() }}
               oncompositionstart={() => composing = true}
@@ -4329,7 +4370,7 @@
         {#each pickable as contact (contact.peerId)}
           <label>
             <input type="checkbox" checked={groupMemberIds.includes(contact.peerId)} onchange={() => toggleGroupMember(contact.peerId)} />
-            <span class="avatar-shell small" style={hue(contact.peerId)}>{#if contactAvatars[contact.peerId]}<img src={contactAvatars[contact.peerId]} alt="" />{:else}<span>{contact.name.slice(0, 1).toUpperCase()}</span>{/if}<i class:online={contact.online}></i></span>
+            <span class="avatar-shell small" style={hue(contact.peerId)}>{#if contactAvatars[contact.peerId]}<img src={contactAvatars[contact.peerId]} alt="" />{:else}<span>{contact.name.slice(0, 1).toUpperCase()}</span>{/if}<i class:online={contact.online} data-status={contact.online ? (contactStatuses[contact.peerId] || 'online') : 'offline'}></i></span>
             <span><strong>{contact.name}</strong><small>{contact.online ? $t('group.online') : $t('group.offlineQueued')}</small></span>
           </label>
         {:else}
@@ -4377,7 +4418,7 @@
 
 {#if profileOpen}
   <div class="modal-backdrop settings-page">
-    <div class="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal settings-modal" class:no-footer={!settingsNeedSave} role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <button class="modal-close" aria-label={$t('window.close')} onclick={() => profileOpen = false}><X size={18} /></button>
       <header class="settings-header">
         <h2 id="settings-title">{$t('settings.title')}</h2>
@@ -4559,10 +4600,12 @@
         </div>
       </div>
 
+      {#if settingsNeedSave}
       <footer class="settings-footer">
         <small>{$t('settings.footer.note')}</small>
         <div><button class="secondary-button" onclick={() => profileOpen = false}>{$t('settings.footer.cancel')}</button><button class="primary-button" disabled={!displayName.trim()} onclick={() => saveProfile()}>{$t('settings.footer.save')}</button></div>
       </footer>
+      {/if}
     </div>
   </div>
 {/if}
@@ -4643,6 +4686,9 @@
   {@const menu = messageMenu}
   <button class="context-scrim" aria-label={$t('ctx.close')} onclick={closeMessageMenu}></button>
   <div class="popup-menu contact-context-menu" style={`left:${menu.x}px;top:${menu.y}px`} role="menu">
+    {#if canCopyMessage(menu.message)}
+      <button role="menuitem" onclick={() => copyMessageText(menu.message)}>{$t('msg.copy')}</button>
+    {/if}
     <button role="menuitem" onclick={() => deleteMessageForMe(menu.message)}>{$t('msg.deleteForMe')}</button>
     {#if canDeleteForEveryone(menu.message)}
       <button role="menuitem" class="danger-item" onclick={() => deleteMessageForEveryone(menu.message)}>{$t('msg.deleteForEveryone')}</button>

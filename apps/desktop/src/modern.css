@@ -1360,6 +1360,10 @@
 
 /* Impostazioni: intestazione sottile e contenuti a gruppi in schede. */
 .settings-page .modal.settings-modal { grid-template-rows: 64px minmax(0, 1fr) 62px; }
+/* Sezioni che si applicano subito (blocco, dispositivi, aggiornamenti...): niente Annulla/Salva. */
+@media (min-width: 721px) {
+  .settings-page .modal.settings-modal.no-footer { grid-template-rows: 64px minmax(0, 1fr); }
+}
 .settings-page .settings-header { min-height: 0; padding: 0 56px 0 28px; }
 .settings-page .modal-close { top: 14px; right: 16px; }
 .settings-page .settings-content { background: color-mix(in srgb, var(--surface-soft) 60%, var(--surface)); }
