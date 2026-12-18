@@ -27,6 +27,7 @@
   import { check, type Update } from '@tauri-apps/plugin-updater'
   import QRCode from 'qrcode'
   import { sounds } from './lib/sounds'
+  import { setNativeBackdrop } from './lib/nativeInsets'
   import AppLock from './lib/AppLock.svelte'
   import LockWindowBar from './lib/LockWindowBar.svelte'
   import AppLockSettings from './lib/AppLockSettings.svelte'
@@ -770,6 +771,9 @@
     // Tasto indietro Android / gesto: chiude la chat e torna alla lista.
     const onPopState = () => { blurActiveField(); mobileChatOpen = false; detailsOpen = false }
     window.addEventListener('popstate', onPopState)
+    // Tastiera su: il pannello emoticon che stava cedendo il posto se ne va.
+    const onKeyboard = (event: Event) => { if ((event as CustomEvent<boolean>).detail) finishEmojiPanelClose() }
+    window.addEventListener('msn-keyboard', onKeyboard)
 
     let unlisten: UnlistenFn | undefined
     let unlistenDrop: UnlistenFn | undefined
@@ -855,6 +859,7 @@
     return () => {
       messagesObserver?.disconnect()
       window.removeEventListener('popstate', onPopState)
+      window.removeEventListener('msn-keyboard', onKeyboard)
       unlisten?.()
       unlistenDrop?.()
       unlistenFocus?.()
@@ -2223,7 +2228,12 @@
   // aperto il campo non ha il fuoco (altrimenti la tastiera si riapre a ogni
   // tocco) e il cursore vive in `savedCaret`.
   let savedCaret: [number, number] | null = null
-  const emojiPanelMode = () => isMobile && emojiOpen
+  // Tornando alla tastiera il pannello resta finché la tastiera non è su: si
+  // restringe da solo (vedi --kb-h in nativeInsets.ts) e la barra di
+  // scrittura non salta. Intanto il cursore è già quello vero del campo.
+  let emojiClosing = false
+  let emojiCloseTimer: ReturnType<typeof setTimeout> | undefined
+  const emojiPanelMode = () => isMobile && emojiOpen && !emojiClosing
 
   function updateMentionQuery() {
     if (!activeGroup || !messageEditor) {
@@ -2325,19 +2335,43 @@
       emojiOpen = !emojiOpen
       return
     }
-    if (emojiOpen) {
+    if (emojiOpen && !emojiClosing) {
       // Di nuovo la tastiera, con il cursore dov'era.
       const [start, end] = draftSelection()
-      emojiOpen = false
+      startEmojiPanelClose()
       messageEditor.focus()
       messageEditor.setSelectionRange(start, end)
       return
     }
+    finishEmojiPanelClose()
     savedCaret = messageEditor
       ? [messageEditor.selectionStart ?? messageText.length, messageEditor.selectionEnd ?? messageText.length]
       : null
-    blurActiveField()
+    // Prima il pannello (alto 0 finché c'è la tastiera), poi giù la tastiera:
+    // il pannello cresce mentre lei scende e la barra resta ferma.
+    setNativeBackdrop(emojiPanelBackground())
     emojiOpen = true
+    blurActiveField()
+  }
+
+  function startEmojiPanelClose() {
+    if (!emojiOpen || emojiClosing) return
+    emojiClosing = true
+    setNativeBackdrop(emojiPanelBackground())
+    // Tastiera fisica, o la tastiera non si apre: si chiude comunque.
+    emojiCloseTimer = setTimeout(finishEmojiPanelClose, 900)
+  }
+
+  function finishEmojiPanelClose() {
+    if (emojiCloseTimer) clearTimeout(emojiCloseTimer)
+    emojiCloseTimer = undefined
+    if (emojiClosing) emojiOpen = false
+    emojiClosing = false
+  }
+
+  function emojiPanelBackground() {
+    const value = getComputedStyle(document.documentElement).getPropertyValue('--surface-raised').trim()
+    return value || '#ffffff'
   }
 
   // Su desktop ":)" scritto a mano diventa subito 🙂 (solo a inizio parola, e
@@ -4000,7 +4034,7 @@
         {/if}
         <form class="composer" onsubmit={(event) => { event.preventDefault(); void sendMessage() }}>
           <div class="composer-field" class:disabled={!canSend}>
-            <button type="button" class="composer-tool" class:active={emojiOpen} disabled={!canSend} aria-label={$t('toolbar.emoticon')} title={$t('toolbar.emoticon')} onclick={toggleEmojiPicker}>{#if isMobile && emojiOpen}<Keyboard size={20} />{:else}<Smile size={20} />{/if}</button>
+            <button type="button" class="composer-tool" class:active={emojiOpen && !emojiClosing} disabled={!canSend} aria-label={$t('toolbar.emoticon')} title={$t('toolbar.emoticon')} onclick={toggleEmojiPicker}>{#if isMobile && emojiOpen && !emojiClosing}<Keyboard size={20} />{:else}<Smile size={20} />{/if}</button>
             <textarea
               bind:this={messageEditor}
               class="message-editor"
@@ -4012,7 +4046,7 @@
               aria-label={$t('composer.message')}
               placeholder={groupLeft ? $t('composer.leftGroup') : !groupCanSend ? $t('composer.cantWrite') : ready ? $t('composer.writeTo', { name: activeGroup?.name || activeContact?.name || '' }) : relayAvailable ? $t('composer.relayHint') : activeGroup ? $t('composer.noParticipants') : activeContact ? $t('composer.contactUnavailable') : $t('composer.chooseConv')}
               oninput={syncDraft}
-              onfocus={() => { if (isMobile && emojiOpen) emojiOpen = false }}
+              onfocus={() => { if (isMobile && emojiOpen) startEmojiPanelClose() }}
               oncompositionstart={() => composing = true}
               oncompositionend={() => { composing = false; syncDraft() }}
               onkeydown={(event) => {

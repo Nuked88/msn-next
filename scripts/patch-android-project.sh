@@ -123,6 +123,7 @@ PACKAGE_LINE="$(grep -m1 '^package ' "$ACTIVITY")"
   echo "$PACKAGE_LINE"
   cat <<'KOTLIN'
 
+import android.graphics.Color
 import android.os.Bundle
 import android.view.View
 import android.webkit.JavascriptInterface
@@ -176,6 +177,14 @@ class MainActivity : TauriActivity() {
   inner class InsetsBridge {
     @JavascriptInterface
     fun get(): String = insetsJson
+
+    // Colore dello spazio sotto la WebView che si vede mentre la tastiera
+    // scorre (per esempio tornando dal pannello emoticon alla tastiera).
+    @JavascriptInterface
+    fun setBackdrop(color: String) {
+      val parsed = try { Color.parseColor(color) } catch (error: IllegalArgumentException) { return }
+      runOnUiThread { findViewById<View>(android.R.id.content)?.setBackgroundColor(parsed) }
+    }
   }
 }
 KOTLIN
