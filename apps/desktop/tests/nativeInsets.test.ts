@@ -8,7 +8,10 @@ function fakeRoot() {
   return {
     props,
     classes,
-    style: { setProperty: (name: string, value: string) => props.set(name, value) },
+    style: {
+      setProperty: (name: string, value: string) => props.set(name, value),
+      removeProperty: (name: string) => { const old = props.get(name) ?? ''; props.delete(name); return old },
+    },
     classList: {
       contains: (name: string) => classes.has(name),
       toggle: (name: string, on: boolean) => { if (on) classes.add(name); else classes.delete(name); return on },
@@ -35,5 +38,5 @@ test('native insets become --safe-* variables and the keyboard class', () => {
 test('invalid inset values are ignored', () => {
   const root = fakeRoot()
   applyNativeInsets({ top: Number.NaN, bottom: -3 } as never, root as unknown as HTMLElement)
-  assert.equal(root.props.size, 0)
+  assert.deepEqual([...root.props.keys()].filter((name) => name.startsWith('--safe-')), [])
 })

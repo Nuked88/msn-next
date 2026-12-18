@@ -1561,8 +1561,11 @@ button:disabled {
   position: relative;
   max-width: 780px;
   margin: 0 0 14px;
-  animation: message-in 180ms ease-out both;
 }
+
+/* Solo i messaggi appena arrivati entrano animati: aprire una chat mostra la
+   cronologia subito, senza far comparire tutte le bolle in dissolvenza. */
+.message-line.fresh { animation: message-in 180ms ease-out both; }
 
 /* Messaggi consecutivi dello stesso mittente: niente nick ripetuto e testo
    sempre allineato. L'orario compare nel margine sinistro solo al passaggio del
@@ -1729,8 +1732,9 @@ button:disabled {
   border: 1px solid color-mix(in srgb, var(--yellow) 48%, var(--line));
   border-radius: 9px;
   background: var(--yellow-soft);
-  animation: nudge-in 340ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
 }
+
+.nudge-message.fresh { animation: nudge-in 340ms cubic-bezier(0.34, 1.56, 0.64, 1) both; }
 
 .nudge-message > span {
   width: 31px;

@@ -152,6 +152,9 @@
     timestampMs?: number
     relayed?: boolean
     failed?: boolean
+    // Quando è arrivato mentre l'app era aperta: solo questi messaggi
+    // entrano con l'animazione, non tutta la cronologia a ogni cambio chat.
+    arrivedAt?: number
   }
 
   type GroupChat = {
@@ -426,6 +429,11 @@
   let offeredEmoticons: ClientEmoticon[] = []
   let running = false
   let starting = false
+  // Diventa true quando il nodo ha mandato la lista contatti (evento `ready`):
+  // prima di allora la lista vuota non va mostrata, altrimenti all'avvio
+  // lampeggia "La tua lista è vuota" prima che arrivino i contatti.
+  let rosterLoaded = false
+  let rosterLoadedTimer: ReturnType<typeof setTimeout> | undefined
   let setupOpen = true
   let profileOpen = false
   let settingsSection: SettingsSection = 'profile'
@@ -586,6 +594,9 @@
   let profileMuteMenu = false
   // Sezioni principali: barra laterale su desktop, barra in basso su mobile.
   let view: 'chats' | 'contacts' | 'settings' = 'chats'
+  // La lista mostrata a sinistra: resta l'ultima (chat o contatti) anche
+  // mentre le impostazioni sono aperte, così non lampeggia un'altra schermata.
+  let listView: 'chats' | 'contacts' = 'chats'
   // Su mobile le impostazioni partono dall'elenco delle sezioni.
   let settingsListOpen = false
   let newChatMenuOpen = false
@@ -681,6 +692,8 @@
   $: activeGroup = chatGroups.find((group) => group.id === selectedGroupId)
   $: conversationKey = selectedGroupId ? `group:${selectedGroupId}` : selectedPeerId
   $: messages = conversationKey ? conversations[conversationKey] || [] : []
+  // Chat non ancora caricata: niente schermata "nessun messaggio" nel frattempo.
+  $: conversationLoading = !!conversationKey && !(conversationKey in conversations)
   // Il nodo manda gli ultimi HISTORY_PAGE messaggi per chat; i precedenti
   // arrivano a pagine quando l'utente li chiede.
   const HISTORY_PAGE = 100
@@ -721,12 +734,12 @@
     }
     return items.filter((item) => rosterFilter !== 'unread' || item.unread > 0).sort((a, b) => b.lastMs - a.lastMs || Number(b.online) - Number(a.online) || a.name.localeCompare(b.name))
   })()
-  $: if (!profileOpen && view === 'settings') view = 'chats'
+  $: if (!profileOpen && view === 'settings') view = listView
   $: sharedFiles = messages.filter((message) => message.kind === 'file' && !message.deleted && message.attachmentId).reverse()
   $: if (!detailsOpen) { editingContactName = false; profileMuteMenu = false }
-  $: chatItems = rosterItems.filter((item) => item.lastMs > 0 || item.unread > 0 || item.key === selectedPeerId || item.key === groupConversationKey(selectedGroupId))
-  $: directoryContacts = [...visibleContacts].sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name))
-  $: directoryGroups = chatGroups.filter((group) => group.name.toLocaleLowerCase().includes(searchQuery.trim().toLocaleLowerCase()))
+  $: chatItems = !rosterLoaded ? [] : rosterItems.filter((item) => item.lastMs > 0 || item.unread > 0 || item.key === selectedPeerId || item.key === groupConversationKey(selectedGroupId))
+  $: directoryContacts = !rosterLoaded ? [] : [...visibleContacts].sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name))
+  $: directoryGroups = !rosterLoaded ? [] : chatGroups.filter((group) => group.name.toLocaleLowerCase().includes(searchQuery.trim().toLocaleLowerCase()))
   // Il partecipante che siamo noi: il nostro peer id o quello di un nostro
   // dispositivo collegato (i gruppi sono condivisi tra i dispositivi).
   $: activeSelf = activeGroup
@@ -876,7 +889,16 @@
     }
   })
 
+  function markRosterLoaded() {
+    rosterLoaded = true
+    if (rosterLoadedTimer) clearTimeout(rosterLoadedTimer)
+    rosterLoadedTimer = undefined
+  }
+
   async function initializeApp() {
+    // Rete di sicurezza: se `ready` non arriva (nodo che non parte), dopo un
+    // po' mostra comunque gli stati vuoti.
+    rosterLoadedTimer = setTimeout(markRosterLoaded, 5000)
     const stop = await listen<ClientEvent>('client-event', ({ payload }) => handleEvent(payload))
     try {
       let profile = await invoke<Profile | null>('profile_load')
@@ -889,6 +911,7 @@
         })
       }
       if (!profile) {
+        markRosterLoaded()
         setupOpen = true
         return stop
       }
@@ -905,8 +928,12 @@
       running = isRunning
       setupOpen = false
       if (!isRunning) await startNode(false)
-      else await requestPendingContactRequests()
+      else {
+        markRosterLoaded()
+        await requestPendingContactRequests()
+      }
     } catch (error) {
+      markRosterLoaded()
       setupOpen = true
       showToast(String(error))
     }
@@ -953,6 +980,7 @@
     // Cliccare Chat/Contatti con la lista nascosta la riapre.
     if (listHidden) toggleList()
     view = next
+    listView = next
   }
 
   function setListCollapsed(collapsed: boolean) {
@@ -1714,7 +1742,7 @@
     }
     if (event.type === 'groupMessage') {
       const key = `group:${event.message.groupId}`
-      const next = toGroupChatMessage(event.message)
+      const next = { ...toGroupChatMessage(event.message), arrivedAt: Date.now() }
       if (event.message.direction === 'in' && event.message.kind === 'file') markAttachment(event.message.attachmentId, 'receiving')
       if (event.message.direction === 'out' && event.message.kind === 'file' && previewSentImages && event.message.attachmentId) {
         requestInlinePreview(event.message.attachmentId, event.message.attachmentMime)
@@ -1774,6 +1802,7 @@
       return
     }
     if (event.type === 'ready') {
+      markRosterLoaded()
       if (contacts.length === 0 && !devicePairingOpen) void openContacts()
       return
     }
@@ -1854,7 +1883,7 @@
 
   function addMessage(message: ClientMessage) {
     const conversation = conversations[message.peerId] || []
-    const next = toChatMessage(message)
+    const next = { ...toChatMessage(message), arrivedAt: Date.now() }
     if (message.direction === 'in' && message.kind === 'file') markAttachment(message.attachmentId, 'receiving')
     if (message.direction === 'out' && message.kind === 'file' && previewSentImages && message.attachmentId) {
       requestInlinePreview(message.attachmentId, message.attachmentMime)
@@ -2455,6 +2484,10 @@
       loadingOlder = ''
       showToast(String(error))
     }
+  }
+
+  function isFresh(message: ChatMessage) {
+    return !!message.arrivedAt && Date.now() - message.arrivedAt < 1500
   }
 
   function prependOlder(key: string, older: ChatMessage[], hasMore: boolean) {
@@ -3437,7 +3470,7 @@
           {#if avatarDataUrl}<img src={avatarDataUrl} alt="" />{:else}<span>{displayName.slice(0, 1).toUpperCase()}</span>{/if}
           <i class:online={running} data-status={running ? presenceStatus : 'offline'}></i>
         </button>
-        <h1>{view === 'contacts' ? $t('nav.contacts') : $t('nav.chats')}</h1>
+        <h1>{listView === 'contacts' ? $t('nav.contacts') : $t('nav.chats')}</h1>
         {#if updateCandidate}
           {@const updateBusy = updateStatus === 'downloading' || updateStatus === 'installing'}
           {@const updateLabel = updateBusy ? (updateStatus === 'installing' ? $t('update.restarting') : $t('settings.updates.progress', { percent: updateProgress })) : $t('update.install', { version: updateCandidate.version })}
@@ -3466,7 +3499,7 @@
             {/if}
           </button>
         {/if}
-        {#if view === 'contacts'}
+        {#if listView === 'contacts'}
           <button class="pane-action" aria-label={$t('roster.footer.newGroup')} title={$t('roster.footer.newGroup')} onclick={openGroupCreation}><UsersRound size={18} /></button>
           <button class="pane-action accent" aria-label={$t('contacts.addFriend')} title={$t('contacts.addFriend')} onclick={openContacts}><UserRoundPlus size={18} /></button>
         {:else}
@@ -3489,7 +3522,7 @@
         </label>
       </div>
 
-      {#if view === 'chats'}
+      {#if listView === 'chats'}
       <div class="roster-filters" role="tablist" aria-label={$t('roster.filter')}>
         <button role="tab" aria-selected={rosterFilter === 'all'} class:active={rosterFilter === 'all'} onclick={() => rosterFilter = 'all'}>{$t('roster.filter.all')}</button>
         <button role="tab" aria-selected={rosterFilter === 'unread'} class:active={rosterFilter === 'unread'} onclick={() => rosterFilter = 'unread'}>{$t('roster.filter.unread')}{#if totalUnread}<small>{totalUnread}</small>{/if}</button>
@@ -3527,7 +3560,9 @@
             </button>
           {/if}
         {:else}
-          {#if searchQuery.trim() || rosterFilter !== 'all'}
+          {#if !rosterLoaded}
+            <!-- lista in caricamento: niente stato vuoto per un istante -->
+          {:else if searchQuery.trim() || rosterFilter !== 'all'}
             <div class="empty-contacts compact">
               {#if !searchQuery.trim() && rosterFilter === 'unread'}
                 <strong>{$t('roster.noUnread.title')}</strong>
@@ -3587,7 +3622,7 @@
           <div class="roster-section-label">{$t('roster.groupChats')}</div>
           {#each directoryGroups as group (group.id)}
             <div class="directory-row">
-              <button class="contact-row" onclick={() => { selectGroup(group.id); view = 'chats' }} oncontextmenu={(event) => showGroupMenu(event, group)}>
+              <button class="contact-row" onclick={() => { selectGroup(group.id); view = listView = 'chats' }} oncontextmenu={(event) => showGroupMenu(event, group)}>
                 <span class="avatar-shell contact-avatar group-chat-avatar" style={hue(group.id)}><UsersRound size={20} /></span>
                 <span class="contact-copy"><strong>{group.name}</strong><small>{$t('roster.participants', { count: group.members.length })}</small></span>
               </button>
@@ -3599,7 +3634,7 @@
           <div class="roster-section-label">{$t('contacts.all')} · {$t('roster.online', { count: onlineContacts.length })}</div>
           {#each directoryContacts as contact (contact.peerId)}
             <div class="directory-row">
-              <button class="contact-row" onclick={() => { selectContact(contact.peerId); view = 'chats' }} oncontextmenu={(event) => showContactMenu(event, contact)}>
+              <button class="contact-row" onclick={() => { selectContact(contact.peerId); view = listView = 'chats' }} oncontextmenu={(event) => showContactMenu(event, contact)}>
                 <span class:offline={!contact.online} class="avatar-shell contact-avatar" style={hue(contact.peerId)}>
                   {#if contactAvatars[contact.peerId]}<img src={contactAvatars[contact.peerId]} alt="" />{:else}<span>{contact.name.slice(0, 1).toUpperCase()}</span>{/if}
                   <i class:online={contact.online} data-status={contact.online ? (contactStatuses[contact.peerId] || 'online') : 'offline'}></i>
@@ -3609,7 +3644,7 @@
               <button class="row-more" aria-label={$t('conv.more')} title={$t('conv.more')} onclick={(event) => openMenuAt(event, contact)}><Ellipsis size={18} /></button>
             </div>
           {/each}
-        {:else if !contactRequests.length}
+        {:else if !contactRequests.length && rosterLoaded}
           <div class="empty-contacts compact">
             <strong>{searchQuery.trim() ? $t('roster.noResults.title') : $t('roster.empty.title')}</strong>
             <p>{searchQuery.trim() ? $t('roster.noResults.body') : $t('roster.empty.body')}</p>
@@ -3618,7 +3653,7 @@
       </section>
       {/if}
 
-      {#if view === 'chats'}<button class="new-chat-fab" aria-label={$t('roster.newChat')} title={$t('roster.newChat')} onclick={() => newChatMenuOpen = !newChatMenuOpen}><SquarePen size={20} /></button>{/if}
+      {#if listView === 'chats'}<button class="new-chat-fab" aria-label={$t('roster.newChat')} title={$t('roster.newChat')} onclick={() => newChatMenuOpen = !newChatMenuOpen}><SquarePen size={20} /></button>{/if}
       {#if !isMobile}
         <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -- a focusable separator is the ARIA pattern for a resizable splitter -->
         <div
@@ -3697,10 +3732,14 @@
               <p class="welcome-kicker">{$t('welcome.kicker')}</p>
               <h1>{$t('welcome.title1')}<br />{$t('welcome.title2')}</h1>
               <p>{$t('welcome.body')}</p>
-              <button class="primary-button" onclick={running ? openContacts : () => setupOpen = true}>
-                {running ? $t('welcome.addContact') : $t('welcome.goOnline')}
-              </button>
+              {#if running || rosterLoaded}
+                <button class="primary-button" onclick={running ? openContacts : () => setupOpen = true}>
+                  {running ? $t('welcome.addContact') : $t('welcome.goOnline')}
+                </button>
+              {/if}
             </div>
+          {:else if conversationLoading}
+            <div class="conversation-loading" aria-busy="true"></div>
           {:else if messages.length === 0}
             <div class="conversation-empty">
               <div class="avatar-shell hero-avatar" class:group-avatar={!!activeGroup} style={hue(activeGroup?.id || activeContact?.peerId)}>
@@ -3723,7 +3762,7 @@
               {#if message.kind === 'notice'}
                 <div class="group-notice"><span>{noticeText(message)}</span></div>
               {:else if message.kind === 'nudge'}
-                <div class="nudge-message" class:mine={message.mine}>
+                <div class="nudge-message" class:mine={message.mine} class:fresh={isFresh(message)}>
                   <span><Zap size={16} /></span>
                   <p><strong>{message.mine ? $t('msg.youNudged') : $t('msg.contactNudged', { name: activeContact?.name || $t('msg.aContact') })}</strong><small>{$t('msg.nudgeShake')}</small></p>
                   <time>{message.time}</time>
@@ -3732,7 +3771,7 @@
                 {@const sameSender = !!prev && prev.kind !== 'nudge' && prev.kind !== 'notice' && prev.mine === message.mine && (prev.senderPeerId || '') === (message.senderPeerId || '') && sameDay(prev.timestampMs, message.timestampMs)}
                 {@const next = messages[index + 1]}
                 {@const lastOfRun = !next || next.kind === 'nudge' || next.kind === 'notice' || next.mine !== message.mine || (next.senderPeerId || '') !== (message.senderPeerId || '') || !sameDay(next.timestampMs, message.timestampMs)}
-                <article class:mine={message.mine} class:file-message={message.kind === 'file'} class:deleted={message.deleted} class:continued={sameSender} class:last-of-run={lastOfRun} class:mentioned={!!activeGroup && !message.mine && !message.deleted && message.kind !== 'file' && mentionsMe(message.body)} class="message-line" oncontextmenu={(event) => openMessageMenu(event, message)}>
+                <article class:mine={message.mine} class:file-message={message.kind === 'file'} class:deleted={message.deleted} class:continued={sameSender} class:last-of-run={lastOfRun} class:mentioned={!!activeGroup && !message.mine && !message.deleted && message.kind !== 'file' && mentionsMe(message.body)} class:fresh={isFresh(message)} class="message-line" oncontextmenu={(event) => openMessageMenu(event, message)}>
                   {#if activeGroup && !message.mine && !sameSender}<strong class="message-sender" style={hue(message.senderPeerId)}>{senderName(message)}</strong>{/if}
                   <div class="bubble">
                     {#if message.deleted}

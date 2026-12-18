@@ -732,8 +732,9 @@
     0 1px 1px color-mix(in srgb, var(--text-strong) 6%, transparent),
     0 3px 10px color-mix(in srgb, var(--text-strong) 5%, transparent);
   transform-origin: bottom left;
-  animation: bubble-in 220ms cubic-bezier(0.22, 1.2, 0.36, 1) both;
 }
+
+.message-line.fresh .bubble { animation: bubble-in 220ms cubic-bezier(0.22, 1.2, 0.36, 1) both; }
 
 .message-line.mine .bubble {
   border-color: transparent;
@@ -1218,8 +1219,12 @@
   padding: 0;
   background: var(--surface);
   backdrop-filter: none;
-  animation: fade-in 140ms ease-out both;
+  animation: none;
 }
+
+/* Lo sfondo copre subito la lista: in dissolvenza entra solo il contenuto,
+   così per un istante non si vedono due schermate sovrapposte. */
+.settings-page .modal.settings-modal > * { animation: fade-in 140ms ease-out both; }
 
 :root.desktop .modal-backdrop.settings-page { border-bottom-right-radius: var(--radius-lg); }
 
