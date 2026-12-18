@@ -865,6 +865,8 @@ struct Incoming<'a> {
     own_devices: &'a HashMap<PeerId, DeviceEntry>,
     /// Il nostro nome, per le menzioni `@nome` nei gruppi.
     own_name: &'a str,
+    /// Dispositivo collegato di un contatto -> il contatto in rubrica.
+    contact_aliases: &'a HashMap<PeerId, PeerId>,
 }
 
 struct SyncConnections<'a> {
@@ -3566,6 +3568,7 @@ impl Node {
                                 vault_jobs: vault_jobs_tx,
                                 own_devices: known_devices,
                                 own_name: display_name,
+                                contact_aliases: &contact_devices.alias,
                             },
                         ),
                         true,
@@ -3852,6 +3855,7 @@ impl Node {
                                                 vault_jobs: vault_jobs_tx,
                                                 own_devices: known_devices,
                                                 own_name: display_name,
+                                                contact_aliases: &contact_devices.alias,
                                             },
                                         );
                                         if !matches!(&resp, ProtocolResponse::Rejected(_)) {
@@ -4028,6 +4032,7 @@ impl Node {
                                     vault_jobs: vault_jobs_tx,
                                     own_devices: known_devices,
                                     own_name: display_name,
+                                    contact_aliases: &contact_devices.alias,
                                 },
                             );
                             if let Some(event) = client_event {
@@ -7184,6 +7189,7 @@ impl Node {
                         vault_jobs: vault_jobs_tx,
                         own_devices: known_devices,
                         own_name: display_name,
+                        contact_aliases: &contact_devices.alias,
                     },
                 );
                 if !matches!(&response, ProtocolResponse::Rejected(_)) {
@@ -9748,6 +9754,10 @@ fn receive_event(peer: PeerId, event: &ChatEvent, context: &mut Incoming<'_>) ->
             }
         }
         ChatEvent::GroupDefinition(definition) => {
+            // Il proprietario scrive i peer id come li conosce lui, e un
+            // account con più dispositivi crea il gruppo con l'id di quello
+            // in uso: qui conta il contatto che abbiamo in rubrica.
+            let definition = &canonical_group_definition(definition, context.contact_aliases);
             let sender = peer.to_string();
             let included = definition
                 .members
@@ -9835,10 +9845,11 @@ fn receive_event(peer: PeerId, event: &ChatEvent, context: &mut Incoming<'_>) ->
                 Ok(_) => return ProtocolResponse::Rejected("inoltro non autorizzato".into()),
                 Err(error) => return ProtocolResponse::Rejected(error.to_string()),
             }
-            if is_own_member(&relay.origin, context.local_peer_id, context.own_devices) {
+            let origin = canonical_member(&relay.origin, context.contact_aliases);
+            if is_own_member(&origin, context.local_peer_id, context.own_devices) {
                 return ProtocolResponse::Ack;
             }
-            receive_group_text(&relay.origin, &relay.message, context)
+            receive_group_text(&origin, &relay.message, context)
         }
         // Lo gestisce il loop, che può pubblicare la nuova definizione.
         ChatEvent::GroupLeave(_) => ProtocolResponse::Ack,
@@ -10747,6 +10758,63 @@ impl Courier<'_> {
             peer,
             event,
         );
+    }
+}
+
+/// Il contatto in rubrica per un partecipante che è un dispositivo collegato
+/// di quel contatto; altrimenti il partecipante così com'è.
+fn canonical_member(member: &str, aliases: &HashMap<PeerId, PeerId>) -> String {
+    member
+        .parse::<PeerId>()
+        .ok()
+        .and_then(|peer| aliases.get(&peer))
+        .map_or_else(|| member.to_owned(), PeerId::to_string)
+}
+
+fn canonical_members(members: &[String], aliases: &HashMap<PeerId, PeerId>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    members
+        .iter()
+        .map(|member| canonical_member(member, aliases))
+        .filter(|member| seen.insert(member.clone()))
+        .collect()
+}
+
+/// La definizione di un gruppo con i peer id dei dispositivi collegati dei
+/// nostri contatti riportati al contatto che conosciamo.
+fn canonical_group_definition(
+    definition: &GroupDefinition,
+    aliases: &HashMap<PeerId, PeerId>,
+) -> GroupDefinition {
+    let mut seen = HashSet::new();
+    let mut bans = Vec::new();
+    for ban in &definition.bans {
+        let peer_id = canonical_member(&ban.peer_id, aliases);
+        if seen.insert(peer_id.clone()) {
+            bans.push(GroupBan {
+                peer_id,
+                expires_at_ms: ban.expires_at_ms,
+            });
+        }
+    }
+    let mut seen = HashSet::new();
+    let member_names = definition
+        .member_names
+        .iter()
+        .map(|(member, name)| (canonical_member(member, aliases), name.clone()))
+        .filter(|(member, _)| seen.insert(member.clone()))
+        .collect();
+    GroupDefinition {
+        group_id: definition.group_id,
+        name: definition.name.clone(),
+        owner_peer: canonical_member(&definition.owner_peer, aliases),
+        members: canonical_members(&definition.members, aliases),
+        admins: canonical_members(&definition.admins, aliases),
+        silenced: canonical_members(&definition.silenced, aliases),
+        bans,
+        revision: definition.revision,
+        member_names,
+        departed: canonical_members(&definition.departed, aliases),
     }
 }
 
@@ -13598,6 +13666,63 @@ mod tests {
                 .await;
 
                 alice.shutdown().await;
+                bob.shutdown().await;
+                carla.shutdown().await;
+            })
+            .await;
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// Un gruppo creato da un dispositivo collegato: Bob e Carla conoscono
+    /// l'account col peer id del PC, ma il gruppo arriva dal laptop. Prima lo
+    /// rifiutavano come "invito al gruppo non autorizzato".
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(windows, ignore = "il teardown libp2p può bloccare l'harness Windows")]
+    async fn group_created_on_a_linked_device_reaches_contacts() {
+        let root = test_root("group-linked");
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let mut pc = TestNode::start(device_config("PC", &root.join("pc"))).await;
+                let mut laptop =
+                    TestNode::start(device_config("Laptop", &root.join("laptop"))).await;
+                let mut bob =
+                    TestNode::start(loopback_config("Bob", &root.join("bob"), None)).await;
+                let mut carla =
+                    TestNode::start(loopback_config("Carla", &root.join("carla"), None)).await;
+                connect_pair(&mut pc, &mut bob).await;
+                connect_pair(&mut pc, &mut carla).await;
+                recovery_code(&mut pc).await;
+                link_devices(&mut pc, &mut laptop).await;
+                let (bob_id, carla_id) = (bob.peer.to_string(), carla.peer.to_string());
+                for id in [&bob_id, &carla_id] {
+                    laptop
+                        .until(|event| {
+                            matches!(event, ClientEvent::ContactUpdated { contact }
+                                if contact.peer_id == *id && contact.secure)
+                        })
+                        .await;
+                }
+
+                laptop.send(ClientCommand::CreateChatGroup {
+                    name: "Dal laptop".into(),
+                    members: vec![bob.peer, carla.peer],
+                });
+                let pc_id = pc.peer.to_string();
+                let group = until_group(&mut bob, |group| group.name == "Dal laptop").await;
+                assert_eq!(group.owner_peer_id, pc_id);
+                until_group(&mut carla, |group| group.name == "Dal laptop").await;
+                until_group(&mut pc, |group| group.name == "Dal laptop").await;
+
+                bob.send(ClientCommand::SendGroupText {
+                    group_id: group.id.clone(),
+                    text: "ciao laptop".into(),
+                });
+                let relayed = until_group_text(&mut carla, "ciao laptop").await;
+                assert_eq!(relayed.sender_peer_id, bob_id);
+
+                pc.shutdown().await;
+                laptop.shutdown().await;
                 bob.shutdown().await;
                 carla.shutdown().await;
             })
