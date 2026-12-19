@@ -294,25 +294,11 @@ impl History {
             conversation TEXT PRIMARY KEY,
             until_ms INTEGER
         );
-        CREATE TABLE IF NOT EXISTS mailbox_secrets (
-            created_at_ms INTEGER PRIMARY KEY,
-            secret BLOB NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS mailbox_keys (
-            peer TEXT PRIMARY KEY,
-            key BLOB NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS mailbox (
-            recipient TEXT NOT NULL,
-            id BLOB NOT NULL,
-            blob BLOB NOT NULL,
-            stored_at_ms INTEGER NOT NULL,
-            PRIMARY KEY (recipient, id)
-        );
-        CREATE TABLE IF NOT EXISTS mailbox_deposits (
-            mark BLOB PRIMARY KEY,
-            deposited_at_ms INTEGER NOT NULL
-        );
+        -- La casella offline sul relay è stata tolta: non resta nulla.
+        DROP TABLE IF EXISTS mailbox_secrets;
+        DROP TABLE IF EXISTS mailbox_keys;
+        DROP TABLE IF EXISTS mailbox;
+        DROP TABLE IF EXISTS mailbox_deposits;
         CREATE TABLE IF NOT EXISTS reactions (
             event_id TEXT NOT NULL,
             peer TEXT NOT NULL,
@@ -848,196 +834,6 @@ impl History {
         // ML-DSA si fissa di nuovo al prossimo handshake.
         self.connection
             .execute("DELETE FROM pq_identities WHERE peer = ?1", [peer])?;
-        self.connection
-            .execute("DELETE FROM mailbox_keys WHERE peer = ?1", [peer])?;
-        Ok(())
-    }
-
-    /// Le chiavi di casella di questo dispositivo, la più recente per prima.
-    /// Ne crea una se manca o se l'ultima è da sostituire, e scarta quelle
-    /// ritirate da troppo tempo.
-    pub fn mailbox_secrets(
-        &self,
-        now_ms: u64,
-    ) -> Result<Vec<crate::mailbox::MailboxSecret>, Box<dyn Error>> {
-        use crate::mailbox::{MailboxSecret, KEEP_RETIRED_MS, ROTATE_AFTER_MS};
-        let load = || -> Result<Vec<MailboxSecret>, Box<dyn Error>> {
-            let mut statement = self
-                .connection
-                .prepare("SELECT secret FROM mailbox_secrets ORDER BY created_at_ms DESC")?;
-            let rows = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
-            let mut secrets = Vec::new();
-            for row in rows {
-                if let Ok(secret) = cbor4ii::serde::from_slice::<MailboxSecret>(&row?) {
-                    secrets.push(secret);
-                }
-            }
-            Ok(secrets)
-        };
-        let mut secrets = load()?;
-        let fresh = secrets
-            .first()
-            .is_some_and(|newest| now_ms.saturating_sub(newest.created_at_ms) < ROTATE_AFTER_MS);
-        if !fresh {
-            let secret = MailboxSecret::generate(now_ms)?;
-            self.connection.execute(
-                "INSERT OR REPLACE INTO mailbox_secrets (created_at_ms, secret) VALUES (?1, ?2)",
-                params![now_ms, cbor4ii::serde::to_vec(Vec::new(), &secret)?],
-            )?;
-            // Si tengono la nuova e la precedente (finché non scade).
-            self.connection.execute(
-                "DELETE FROM mailbox_secrets WHERE created_at_ms < ?1",
-                [now_ms.saturating_sub(ROTATE_AFTER_MS + KEEP_RETIRED_MS)],
-            )?;
-            secrets = load()?;
-        }
-        Ok(secrets)
-    }
-
-    /// Chiave di casella annunciata da un dispositivo di un contatto.
-    pub fn save_mailbox_key(
-        &self,
-        peer: &str,
-        key: &msnnext_protocol::MailboxKey,
-    ) -> Result<(), Box<dyn Error>> {
-        self.connection.execute(
-            "INSERT OR REPLACE INTO mailbox_keys (peer, key) VALUES (?1, ?2)",
-            params![peer, cbor4ii::serde::to_vec(Vec::new(), key)?],
-        )?;
-        Ok(())
-    }
-
-    pub fn forget_mailbox_key(&self, peer: &str) -> Result<(), Box<dyn Error>> {
-        self.connection
-            .execute("DELETE FROM mailbox_keys WHERE peer = ?1", [peer])?;
-        Ok(())
-    }
-
-    pub fn mailbox_key(
-        &self,
-        peer: &str,
-    ) -> Result<Option<msnnext_protocol::MailboxKey>, Box<dyn Error>> {
-        let bytes: Option<Vec<u8>> = self
-            .connection
-            .query_row(
-                "SELECT key FROM mailbox_keys WHERE peer = ?1",
-                [peer],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(bytes.and_then(|bytes| cbor4ii::serde::from_slice(&bytes).ok()))
-    }
-
-    /// Messaggi già lasciati in una casella e non ancora scaduti: dopo un
-    /// riavvio non si depositano una seconda volta.
-    pub fn mailbox_deposits(&self, now_ms: u64) -> Result<Vec<[u8; 16]>, Box<dyn Error>> {
-        self.connection.execute(
-            "DELETE FROM mailbox_deposits WHERE deposited_at_ms < ?1",
-            [now_ms.saturating_sub(MAILBOX_TTL_MS)],
-        )?;
-        let mut statement = self
-            .connection
-            .prepare("SELECT mark FROM mailbox_deposits")?;
-        let rows = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
-        let mut marks = Vec::new();
-        for row in rows {
-            if let Ok(mark) = <[u8; 16]>::try_from(row?.as_slice()) {
-                marks.push(mark);
-            }
-        }
-        Ok(marks)
-    }
-
-    pub fn record_mailbox_deposit(
-        &self,
-        mark: &[u8; 16],
-        now_ms: u64,
-    ) -> Result<(), Box<dyn Error>> {
-        self.connection.execute(
-            "INSERT OR REPLACE INTO mailbox_deposits (mark, deposited_at_ms) VALUES (?1, ?2)",
-            params![mark.as_slice(), now_ms],
-        )?;
-        Ok(())
-    }
-
-    /// Relay: conserva una busta per `recipient`. Rifiuta oltre i limiti per
-    /// destinatario e totali; la stessa busta due volte conta una.
-    pub fn mailbox_put(
-        &self,
-        recipient: &str,
-        id: &[u8; 16],
-        blob: &[u8],
-        now_ms: u64,
-    ) -> Result<Result<(), &'static str>, Box<dyn Error>> {
-        let (count, bytes): (u64, u64) = self.connection.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(LENGTH(blob)), 0) FROM mailbox WHERE recipient = ?1",
-            [recipient],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        if count >= MAILBOX_MAX_MESSAGES || bytes + blob.len() as u64 > MAILBOX_MAX_BYTES {
-            return Ok(Err("casella del destinatario piena"));
-        }
-        let total: u64 = self.connection.query_row(
-            "SELECT COALESCE(SUM(LENGTH(blob)), 0) FROM mailbox",
-            [],
-            |row| row.get(0),
-        )?;
-        if total + blob.len() as u64 > MAILBOX_MAX_TOTAL_BYTES {
-            return Ok(Err("relay pieno"));
-        }
-        self.connection.execute(
-            "INSERT OR IGNORE INTO mailbox (recipient, id, blob, stored_at_ms)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![recipient, id.as_slice(), blob, now_ms],
-        )?;
-        Ok(Ok(()))
-    }
-
-    /// Relay: le buste più vecchie in attesa per `recipient`, fino a
-    /// `max_bytes` in tutto (almeno una, se ce n'è).
-    pub fn mailbox_fetch(
-        &self,
-        recipient: &str,
-        max_bytes: usize,
-    ) -> Result<Vec<StoredLetter>, Box<dyn Error>> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, blob FROM mailbox WHERE recipient = ?1 ORDER BY stored_at_ms, rowid",
-        )?;
-        let mut rows = statement.query([recipient])?;
-        let mut messages = Vec::new();
-        let mut size = 0;
-        while let Some(row) = rows.next()? {
-            let id: Vec<u8> = row.get(0)?;
-            let blob: Vec<u8> = row.get(1)?;
-            let Ok(id) = <[u8; 16]>::try_from(id.as_slice()) else {
-                continue;
-            };
-            if !messages.is_empty() && size + blob.len() > max_bytes {
-                break;
-            }
-            size += blob.len();
-            messages.push((id, blob));
-        }
-        Ok(messages)
-    }
-
-    /// Relay: il destinatario ha ricevuto queste buste, si cancellano.
-    pub fn mailbox_ack(&self, recipient: &str, ids: &[[u8; 16]]) -> Result<(), Box<dyn Error>> {
-        for id in ids {
-            self.connection.execute(
-                "DELETE FROM mailbox WHERE recipient = ?1 AND id = ?2",
-                params![recipient, id.as_slice()],
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Relay: scarta le buste che nessuno ha ritirato in tempo.
-    pub fn mailbox_expire(&self, now_ms: u64) -> Result<(), Box<dyn Error>> {
-        self.connection.execute(
-            "DELETE FROM mailbox WHERE stored_at_ms < ?1",
-            [now_ms.saturating_sub(MAILBOX_TTL_MS)],
-        )?;
         Ok(())
     }
 
@@ -2450,15 +2246,6 @@ fn versioned_entity(operation: &mut SyncOperation) -> Option<(String, &mut u64)>
     }
 }
 
-/// Limiti della casella offline sul relay.
-/// Una busta nella casella del relay: id e contenuto cifrato.
-pub(crate) type StoredLetter = ([u8; 16], Vec<u8>);
-const MAILBOX_MAX_MESSAGES: u64 = 500;
-const MAILBOX_MAX_BYTES: u64 = 8 * 1024 * 1024;
-const MAILBOX_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// Una busta non ritirata viene cancellata dopo due settimane.
-pub(crate) const MAILBOX_TTL_MS: u64 = 14 * 24 * 60 * 60 * 1000;
-
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3116,58 +2903,6 @@ mod tests {
         rekey_database(&path, [31; 32], [32; 32]).unwrap();
         let history = History::open(&path, [32; 32]).unwrap();
         assert_eq!(history.latest(1).unwrap()[0].body, "trasferito");
-        drop(history);
-        fs::remove_file(path).ok();
-    }
-
-    #[test]
-    fn relay_mailbox_keeps_letters_until_acked_within_its_limits() {
-        let path = std::env::temp_dir().join(format!("msnnext-mailbox-{}.db", std::process::id()));
-        fs::remove_file(&path).ok();
-        let history = History::open(&path, [41; 32]).unwrap();
-        assert!(history
-            .mailbox_put("bob", &[1; 16], b"uno", 10)
-            .unwrap()
-            .is_ok());
-        assert!(history
-            .mailbox_put("bob", &[2; 16], b"due", 20)
-            .unwrap()
-            .is_ok());
-        // La stessa busta due volte conta una.
-        assert!(history
-            .mailbox_put("bob", &[1; 16], b"uno", 30)
-            .unwrap()
-            .is_ok());
-        assert!(history
-            .mailbox_put("carol", &[3; 16], b"tre", 30)
-            .unwrap()
-            .is_ok());
-
-        // Ognuno ritira solo la propria casella, dalla più vecchia.
-        let waiting = history.mailbox_fetch("bob", 1024).unwrap();
-        assert_eq!(
-            waiting,
-            vec![([1; 16], b"uno".to_vec()), ([2; 16], b"due".to_vec())]
-        );
-        // Il tetto di una risposta lascia comunque passare una busta.
-        assert_eq!(history.mailbox_fetch("bob", 1).unwrap().len(), 1);
-
-        // Confermare le buste di un altro non le cancella.
-        history.mailbox_ack("bob", &[[3; 16], [1; 16]]).unwrap();
-        assert_eq!(history.mailbox_fetch("bob", 1024).unwrap().len(), 1);
-        assert_eq!(history.mailbox_fetch("carol", 1024).unwrap().len(), 1);
-
-        // Casella piena: oltre il tetto per destinatario si rifiuta.
-        let big = vec![0u8; MAILBOX_MAX_BYTES as usize];
-        assert!(history
-            .mailbox_put("bob", &[4; 16], &big, 40)
-            .unwrap()
-            .is_err());
-
-        // Ciò che nessuno ritira scade.
-        history.mailbox_expire(25 + MAILBOX_TTL_MS).unwrap();
-        assert!(history.mailbox_fetch("bob", 1024).unwrap().is_empty());
-        assert_eq!(history.mailbox_fetch("carol", 1024).unwrap().len(), 1);
         drop(history);
         fs::remove_file(path).ok();
     }

@@ -63,7 +63,6 @@ A P2P desktop messenger inspired by MSN Messenger. Its goal is to keep text, nud
 - Ed25519- and ML-DSA-65-signed v2 contact links; QR uses a compact Ed25519-signed v3 card because an ML-DSA-65 signature does not fit in one QR code, while retaining v1 card support;
 - restrictive WebView CSP and a fingerprint displayed in the GUI;
 - public mininode preconfigured as bootstrap and Circuit Relay v2 for clients behind CGNAT;
-- offline mailbox on the mininode: text messages for an unreachable contact wait there for up to 14 days, sealed for the recipient's mailbox key (X25519 + ML-KEM-768) and signed by the sender (Ed25519 + ML-DSA-65). The relay cannot read them but sees sender, recipient, and size. It can be turned off in the network settings.
 
 ## What works today
 
@@ -74,7 +73,6 @@ A P2P desktop messenger inspired by MSN Messenger. Its goal is to keep text, nud
 - sending and receiving text messages;
 - text history and contact list after a restart;
 - synchronizing contacts, messages, groups, renames, and deletions while at least two account devices are online;
-- text messages to an offline contact through the relay mailbox;
 - basic nudge with web-window animation;
 - release bundles for Windows, macOS, Linux (x64 and ARM64), and Android.
 
@@ -106,7 +104,7 @@ The original file sent is not copied into the msnnext archive: it is read in chu
 
 ### Group chats
 
-- text is queued for members who are offline and also goes through the relay mailbox; a file waits for an offline member only while the sender's app stays open, and does not reach members who are not the sender's contacts;
+- text is queued on the sender's device for members who are offline and is delivered when both are online; a file waits for an offline member only while the sender's app stays open, and does not reach members who are not the sender's contacts;
 - owner, administrators, and members have a persistent hierarchy; owners and administrators can apply mutes, temporary bans, and permanent bans; the owner can add and remove members, and anyone can leave;
 - a message sent to a linked device that has not synchronized the group yet is rejected as an unknown group;
 - nudges are not available in group chats.
@@ -116,7 +114,7 @@ The original file sent is not copied into the msnnext archive: it is read in chu
 - automatic reconnection still needs long-running tests on two PCs and different networks;
 - hole punching and relay fallback have not been tested across two real NATs;
 - there is only one preconfigured public relay, so there is currently no redundancy if the VPS is unavailable;
-- offline messages cover text, group text, edits, reactions, and deletions only: files, nudges, and custom emoticon images still need both sides online, and a contact receives them only after one secure session (that is when mailbox keys are exchanged); the double tick appears only once both sides are online together, because the mailbox carries no receipts;
+- there is no store-and-forward: nothing waits on the relay. A message for an offline contact stays queued on the sender's device and is delivered when both are online at the same time; the relay only sees who talks to whom while a relayed connection is open;
 - the mininode coordinates reachability and relay but does not retain synchronized data; without overlapping online time between two devices, no synchronization occurs;
 - multi-device pairing and synchronization still need testing on two real installations behind different NATs;
 - on Android the background service and the Keystore wrapping have been built but not yet verified on a range of real phones; on macOS the identity still relies on a key derived from the hardware UUID.
@@ -151,7 +149,7 @@ apps/cli                 Rust core and CLI client
 apps/desktop             Svelte GUI
 apps/desktop/src-tauri   Tauri desktop backend
 crates/protocol          shared events and formats
-services/mininode        public bootstrap, relay, and offline mailbox node
+services/mininode        public bootstrap and relay node
 ```
 
 ## Starting the desktop app

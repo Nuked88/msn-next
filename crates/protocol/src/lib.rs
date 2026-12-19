@@ -161,20 +161,6 @@ pub struct PresenceUpdate {
     /// persona. Dichiarato dal mittente: serve solo a mostrare il badge.
     #[serde(default)]
     pub bot: bool,
-    /// Chiave pubblica della casella offline di questo dispositivo: chi la
-    /// conosce può lasciargli un messaggio cifrato sul relay quando non è
-    /// raggiungibile. `None` se il dispositivo non usa la casella.
-    #[serde(default)]
-    pub mailbox: Option<MailboxKey>,
-}
-
-/// Chiave pubblica ibrida (X25519 + ML-KEM-768) a cui cifrare i messaggi
-/// lasciati nella casella offline. Arriva dentro il canale cifrato, quindi è
-/// autenticata dal dispositivo che la annuncia.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MailboxKey {
-    pub x25519: [u8; 32],
-    pub ml_kem: Vec<u8>,
 }
 
 /// Prova di appartenenza a un account, presentata ai contatti: la chiave

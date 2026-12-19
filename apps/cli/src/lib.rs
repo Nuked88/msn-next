@@ -11,8 +11,6 @@ mod gate;
 mod history;
 mod images;
 mod invite;
-mod mailbox;
-mod offline;
 mod on_chat;
 mod on_contacts;
 mod on_devices;
@@ -63,8 +61,8 @@ use msnnext_protocol::{
     resolve_emoticons, validate_text_message, validate_triggers, AccountProof, AttachmentCancel,
     AttachmentManifest, AvatarRequest, AvatarUpdate, ChatEvent, DeleteRequest, Emoticon,
     EmoticonOffer, EmoticonSpan, Envelope, GroupAttachmentOffer, GroupBan, GroupDefinition,
-    GroupLeave, GroupRelayMessage, GroupTextMessage, MailboxKey, Mime, Nudge, NudgeRateLimit,
-    PresenceUpdate, ProtocolResponse, RevocationList, TextMessage, Trigger, PROTOCOL_VERSION,
+    GroupLeave, GroupRelayMessage, GroupTextMessage, Mime, Nudge, NudgeRateLimit, PresenceUpdate,
+    ProtocolResponse, RevocationList, TextMessage, Trigger, PROTOCOL_VERSION,
 };
 use root::RootIdentity;
 pub use search::ClientSearchHit;
@@ -879,8 +877,6 @@ mod behaviour {
             request_response::cbor::Behaviour<SealedDeviceMessage, SealedDeviceMessage>,
         pub(crate) invite:
             request_response::cbor::Behaviour<invite::InviteRequest, invite::InviteResponse>,
-        pub(crate) mailbox:
-            request_response::cbor::Behaviour<mailbox::MailboxRequest, mailbox::MailboxResponse>,
         pub(crate) mdns: Toggle<mdns::tokio::Behaviour>,
         pub(crate) identify: identify::Behaviour,
         pub(crate) kad: kad::Behaviour<kad::store::MemoryStore>,
@@ -1062,18 +1058,6 @@ fn build_behaviour(
                     ProtocolSupport::Outbound
                 } else {
                     ProtocolSupport::Full
-                },
-            )],
-            request_response::Config::default(),
-        ),
-        // Casella offline: il relay la serve, i client la usano soltanto.
-        mailbox: request_response::cbor::Behaviour::new(
-            [(
-                StreamProtocol::new("/msnnext/mailbox/1"),
-                if relay_server_enabled {
-                    ProtocolSupport::Inbound
-                } else {
-                    ProtocolSupport::Outbound
                 },
             )],
             request_response::Config::default(),
@@ -1390,14 +1374,10 @@ async fn run_node(
     // Estensioni (minuscole, senza punto) accettate automaticamente. Vuoto = off.
     let auto_accept_extensions = HashSet::<String>::new();
     // Stato di presenza comunicato ai contatti: "online" | "busy" | "away".
-    let mailbox_state = offline::State::new(&history, args.mailbox && !args.relay_server)?;
     let presence_status = OwnPresence {
         status: String::from("online"),
         bot: args.bot,
-        mailbox: mailbox_state.public_key(),
     };
-    let mut mailbox_tick = tokio::time::interval(offline::TICK);
-    mailbox_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // (peer, chiave, rinnovo di una sessione attiva)
     let pending_inbound_handshakes =
         HashMap::<request_response::InboundRequestId, (PeerId, SessionKey, bool)>::new();
@@ -1671,9 +1651,7 @@ async fn run_node(
         account_state_seeded: false,
         device_sync_tick,
         handshake_tick,
-        mailbox: mailbox_state,
         pulls: pull::State::default(),
-        mailbox_tick,
         args,
         commands,
         events,
@@ -1694,7 +1672,6 @@ async fn run_node(
             _ = node.device_sync_tick.tick(), if !node.online_devices.is_empty() => node.on_device_sync_tick(),
             _ = node.delivery_tick.tick(), if !node.pending_messages.is_empty() => node.on_delivery_tick(),
             _ = node.handshake_tick.tick(), if !node.peers.is_empty() => node.on_handshake_tick(),
-            _ = node.mailbox_tick.tick() => node.on_mailbox_tick(),
             _ = wait_for_reconnect(next_reconnect.map(|(_, deadline)| deadline)) => node.on_reconnect_due(next_reconnect),
             line = node.lines.next_line(), if node.stdin_open => node.on_stdin_line(line?),
             command = node.commands.recv(), if node.commands_open => node.on_command(command),
@@ -1944,9 +1921,7 @@ struct Node {
     device_sync_tick: tokio::time::Interval,
     revoked_devices: HashSet<PeerId>,
     handshake_tick: tokio::time::Interval,
-    mailbox: offline::State,
     pulls: pull::State,
-    mailbox_tick: tokio::time::Interval,
     args: ClientConfig,
     commands: mpsc::UnboundedReceiver<ClientCommand>,
     events: mpsc::UnboundedSender<ClientEvent>,
@@ -3635,17 +3610,12 @@ fn exchange_avatars(
 struct OwnPresence {
     status: String,
     bot: bool,
-    /// Chiave della casella offline, se l'utente la usa.
-    mailbox: Option<MailboxKey>,
 }
 
 /// Ciò che serve a `presence_update`: lo stato del nodo, o una stringa nei test.
 trait PresenceState {
     fn status(&self) -> &str;
     fn bot(&self) -> bool;
-    fn mailbox(&self) -> Option<MailboxKey> {
-        None
-    }
 }
 
 impl PresenceState for OwnPresence {
@@ -3654,9 +3624,6 @@ impl PresenceState for OwnPresence {
     }
     fn bot(&self) -> bool {
         self.bot
-    }
-    fn mailbox(&self) -> Option<MailboxKey> {
-        self.mailbox.clone()
     }
 }
 
@@ -3683,7 +3650,6 @@ fn presence_update<S: PresenceState + ?Sized>(
         account: account.clone(),
         avatar: *avatar,
         bot: status.bot(),
-        mailbox: status.mailbox(),
     }
 }
 
@@ -7327,9 +7293,6 @@ pub struct ClientConfig {
     /// "Nascondi il mio IP": con i contatti si parla solo attraverso il
     /// relay, mai con una connessione diretta.
     hide_ip: bool,
-    /// Casella offline sul relay: i contatti possono lasciarvi messaggi
-    /// cifrati quando non siamo raggiungibili, e noi a loro.
-    mailbox: bool,
     identity: PathBuf,
     identity_bytes: Option<Vec<u8>>,
     ml_dsa_seed: Option<[u8; 32]>,
@@ -7359,12 +7322,6 @@ impl ClientConfig {
     /// contatti, tutto passa dal relay (più lento, soprattutto per i file).
     pub fn with_hide_ip(mut self, hide_ip: bool) -> Self {
         self.hide_ip = hide_ip;
-        self
-    }
-
-    /// Spegne o accende la casella offline (accesa se non si dice altro).
-    pub fn with_mailbox(mut self, mailbox: bool) -> Self {
-        self.mailbox = mailbox;
         self
     }
 
@@ -7436,7 +7393,6 @@ impl ClientConfig {
             relay_server: false,
             lan_discovery: true,
             hide_ip: false,
-            mailbox: true,
             identity: data_dir.join("identity.key"),
             identity_bytes: None,
             ml_dsa_seed: None,
@@ -7480,7 +7436,6 @@ impl ClientConfig {
         let mut downloads = PathBuf::from(".msnnext/downloads");
         let mut history = PathBuf::from(".msnnext/history.db");
         let mut notifications = false;
-        let mut mailbox = true;
         let mut name = std::env::var("USERNAME").unwrap_or_else(|_| "Amico".into());
         let mut args = args.into_iter().map(Into::into);
         while let Some(flag) = args.next() {
@@ -7504,7 +7459,6 @@ impl ClientConfig {
                 "--downloads" => downloads = value.into(),
                 "--history" => history = value.into(),
                 "--notify" => notifications = value.parse()?,
-                "--mailbox" => mailbox = value.parse()?,
                 "--name" => name = value,
                 _ => return Err(format!("opzione sconosciuta: {flag}").into()),
             }
@@ -7521,7 +7475,6 @@ impl ClientConfig {
             relay_server,
             lan_discovery: true,
             hide_ip: false,
-            mailbox,
             identity,
             identity_bytes: None,
             ml_dsa_seed: None,

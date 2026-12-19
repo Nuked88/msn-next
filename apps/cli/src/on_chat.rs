@@ -544,34 +544,6 @@ impl Node {
                                         now_ms(),
                                     )?;
                                 }
-                                // La chiave di casella vale solo se arriva
-                                // dal canale cifrato di un contatto.
-                                if known_contacts.contains(&contact)
-                                    && !known_devices.contains_key(&peer)
-                                {
-                                    offline::remember_key(history, peer, presence)?;
-                                }
-                                if presence.online && !should_initiate(local_peer_id, peer) {
-                                    // Il responder ricambia dentro il canale
-                                    // cifrato: è lì che viaggia la sua chiave
-                                    // di casella. L'iniziatore non risponde,
-                                    // quindi non c'è ping-pong.
-                                    send_event(
-                                        swarm,
-                                        sessions,
-                                        contact_devices,
-                                        peer,
-                                        local_peer_id,
-                                        sent_numbers,
-                                        ChatEvent::Presence(presence_update(
-                                            display_name,
-                                            presence_status,
-                                            true,
-                                            account_proof,
-                                            own_avatar_id,
-                                        )),
-                                    );
-                                }
                             }
                             // Un reinvio dopo un timeout può far arrivare due volte
                             // lo stesso messaggio: confermalo senza mostrarlo di nuovo.
@@ -984,11 +956,9 @@ impl Node {
                                 );
                                 handshake_retries.remove(&peer);
                                 log::info!("handshake ibrido completato: {peer}");
-                                // Presence dentro il canale cifrato: fa usare
-                                // subito al responder una sessione rinnovata e
-                                // porta ciò che vale solo se autenticato (la
-                                // chiave della casella offline).
-                                {
+                                // Dopo un rinnovo: un messaggio nel canale
+                                // fa usare subito al responder la sessione nuova.
+                                if rekey {
                                     send_event(
                                         swarm,
                                         sessions,

@@ -588,9 +588,6 @@ impl Node {
                 log::info!("hole punching: {event:?}");
             }
             SwarmEvent::Behaviour(BehaviourEvent::Ping(_)) => {}
-            SwarmEvent::Behaviour(BehaviourEvent::Mailbox(event)) => {
-                return self.on_mailbox_event(event)
-            }
             SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(discovered))) => {
                 for (peer_id, address) in discovered {
                     let base = split_peer_address(&address)
