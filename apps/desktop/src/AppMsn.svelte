@@ -53,6 +53,7 @@
     Ellipsis,
     EllipsisVertical,
     SquarePen,
+    Check,
     CheckCheck,
     MessageCircleMore,
     PanelLeftClose,
@@ -122,6 +123,7 @@
     attachmentMime?: string
     eventId?: string
     relayed?: boolean
+    pending?: boolean
   }
 
   type ClientEmoticonSpan = { start: number; end: number; assetId: string }
@@ -239,6 +241,9 @@
     | { type: 'attachmentExported'; path: string }
     | { type: 'error'; message: string }
     | { type: 'messageFailed'; peerId: string; eventId: string; reason: string }
+    | { type: 'messageDelivered'; peerId: string; eventId: string }
+    | { type: 'pendingMessages'; eventIds: string[] }
+    | { type: 'unreadCounts'; counts: Record<string, number> }
     | { type: 'ready' }
     | { type: 'stopped' }
 
@@ -1189,7 +1194,38 @@
     return until === -1 || until > Date.now()
   }
 
+  // I non letti li tiene il core (sopravvivono al riavvio e valgono per
+  // tutti i dispositivi dell'account): qui si dice solo "ho letto".
+  let savedUnread: Record<string, number> = {}
+
+  function activeConversationKey() {
+    return selectedGroupId ? groupConversationKey(selectedGroupId) : selectedPeerId ? peerConversationKey(selectedPeerId) : ''
+  }
+
+  // La conversazione è davvero sotto gli occhi: finestra attiva e, su
+  // telefono, chat aperta (non la lista).
+  function viewingConversation(key: string) {
+    return windowFocused && !!key && activeConversationKey() === key && (!isMobile || mobileChatOpen)
+  }
+
+  function markRead(key: string) {
+    if (!key) return
+    delete savedUnread[key]
+    if (running) void invoke('node_mark_read', { conversation: key }).catch(() => {})
+  }
+
+  function applyUnreadCounts(counts: Record<string, number>) {
+    savedUnread = { ...counts }
+    const viewing = activeConversationKey()
+    if (viewingConversation(viewing) && counts[viewing]) markRead(viewing)
+    const unreadOf = (key: string) => viewingConversation(key) ? 0 : counts[key] || 0
+    contacts = contacts.map((contact) => ({ ...contact, unread: unreadOf(peerConversationKey(contact.peerId)) }))
+    chatGroups = chatGroups.map((group) => ({ ...group, unread: unreadOf(groupConversationKey(group.id)) }))
+  }
+
   function markActiveConversationRead() {
+    const key = activeConversationKey()
+    if (!viewingConversation(key)) return
     if (selectedPeerId) {
       contacts = contacts.map((contact) =>
         contact.peerId === selectedPeerId ? { ...contact, unread: 0 } : contact
@@ -1199,6 +1235,7 @@
         group.id === selectedGroupId ? { ...group, unread: 0 } : group
       )
     }
+    markRead(key)
   }
 
   async function muteConversation(conversation: string, durationMs: number | null) {
@@ -1333,6 +1370,10 @@
     incomingAttachmentOffers = []
     attachmentPreviews = {}
     olderAvailable = {}
+    messageText = ''
+    drafts.clear()
+    pendingIds = new Set()
+    savedUnread = {}
     selectedPeerId = ''
     selectedGroupId = ''
     detailsOpen = false
@@ -1482,7 +1523,20 @@
       markMessageDeleted(event.eventId)
       return
     }
+    if (event.type === 'unreadCounts') {
+      applyUnreadCounts(event.counts)
+      return
+    }
+    if (event.type === 'messageDelivered') {
+      setPending([event.eventId], false)
+      return
+    }
+    if (event.type === 'pendingMessages') {
+      setPending(event.eventIds, true)
+      return
+    }
     if (event.type === 'messageFailed') {
+      setPending([event.eventId], false)
       markMessageFailed(event.eventId)
       showToast($t('toast.messageNotDelivered', { reason: event.reason }))
       return
@@ -1735,7 +1789,7 @@
     if (event.type === 'groupChatsUpdated') {
       chatGroups = event.groups.map((group) => ({
         ...group,
-        unread: chatGroups.find((current) => current.id === group.id)?.unread || 0,
+        unread: chatGroups.find((current) => current.id === group.id)?.unread ?? savedUnread[groupConversationKey(group.id)] ?? 0,
       }))
       if (selectedGroupId && !chatGroups.some((group) => group.id === selectedGroupId)) {
         selectedGroupId = ''
@@ -1768,7 +1822,8 @@
         ...conversations,
         [key]: [...(conversations[key] || []), next],
       }
-      if (event.message.direction === 'in' && event.message.kind !== 'notice' && (!windowFocused || selectedGroupId !== event.message.groupId)) {
+      if (event.message.direction === 'in' && viewingConversation(groupConversationKey(event.message.groupId))) markRead(groupConversationKey(event.message.groupId))
+      if (event.message.direction === 'in' && event.message.kind !== 'notice' && !viewingConversation(groupConversationKey(event.message.groupId))) {
         chatGroups = chatGroups.map((group) => group.id === event.message.groupId
           ? { ...group, unread: group.unread + 1 }
           : group)
@@ -1836,7 +1891,7 @@
           : contact
       )
     } else {
-      contacts = [...contacts, { ...next, unread: 0 }]
+      contacts = [...contacts, { ...next, unread: savedUnread[peerConversationKey(next.peerId)] ?? 0 }]
     }
     if (!selectedPeerId) {
       selectedPeerId = next.peerId
@@ -1901,6 +1956,7 @@
   function addMessage(message: ClientMessage) {
     const conversation = conversations[message.peerId] || []
     const next = { ...toChatMessage(message), arrivedAt: Date.now() }
+    if (message.pending && message.eventId) setPending([message.eventId], true)
     if (message.direction === 'in' && message.kind === 'file') markAttachment(message.attachmentId, 'receiving')
     if (message.direction === 'out' && message.kind === 'file' && previewSentImages && message.attachmentId) {
       requestInlinePreview(message.attachmentId, message.attachmentMime)
@@ -1910,7 +1966,8 @@
       [message.peerId]: [...conversation, next],
     }
     const conversationKey = peerConversationKey(message.peerId)
-    if (message.direction === 'in' && (!windowFocused || selectedPeerId !== message.peerId)) {
+    if (message.direction === 'in' && viewingConversation(conversationKey)) markRead(conversationKey)
+    if (message.direction === 'in' && !viewingConversation(conversationKey)) {
       contacts = contacts.map((contact) =>
         contact.peerId === message.peerId
           ? { ...contact, unread: contact.unread + 1 }
@@ -1987,6 +2044,7 @@
     )
     scrollMessages(true)
     void focusComposer()
+    markRead(activeConversationKey())
   }
 
   function selectGroup(id: string) {
@@ -1999,6 +2057,7 @@
     chatGroups = chatGroups.map((group) => group.id === id ? { ...group, unread: 0 } : group)
     scrollMessages(true)
     void focusComposer()
+    markRead(activeConversationKey())
   }
 
   function senderName(message: ChatMessage) {
@@ -2321,6 +2380,23 @@
     if (!messageEditor) return
     messageEditor.style.height = 'auto'
     messageEditor.style.height = `${messageEditor.scrollHeight}px`
+  }
+
+  // Una bozza per conversazione: il testo scritto in una chat non deve
+  // restare nel campo (e partire per sbaglio) quando se ne apre un'altra.
+  const drafts = new Map<string, string>()
+  let draftKey = ''
+  $: switchDraft(selectedGroupId ? `group:${selectedGroupId}` : selectedPeerId ? `peer:${selectedPeerId}` : '')
+
+  function switchDraft(key: string) {
+    if (key === draftKey) return
+    if (draftKey) {
+      if (messageText) drafts.set(draftKey, messageText)
+      else drafts.delete(draftKey)
+    }
+    draftKey = key
+    const saved = drafts.get(key) ?? ''
+    setDraft(saved, saved.length)
   }
 
   function setDraft(text: string, caret: number) {
@@ -3391,6 +3467,19 @@
       && (message.timestampMs === undefined || Date.now() - message.timestampMs < deleteEveryoneWindowMs)
   }
 
+  // Testi inviati che aspettano ancora la conferma del destinatario (in coda
+  // se è offline). La conferma è quella che il protocollo manda già.
+  let pendingIds = new Set<string>()
+
+  function setPending(ids: string[], pending: boolean) {
+    const next = new Set(pendingIds)
+    for (const id of ids) {
+      if (pending) next.add(id)
+      else next.delete(id)
+    }
+    pendingIds = next
+  }
+
   function markMessageFailed(eventId: string) {
     const next: Record<string, ChatMessage[]> = {}
     for (const [key, list] of Object.entries(conversations)) {
@@ -3839,7 +3928,7 @@
                     <span class="message-meta">
                       {#if message.relayed}<span class="relayed-badge" title={$t('msg.relayedHint')}><Share2 size={11} /></span>{/if}
                       <time>{message.time}</time>
-                      {#if message.mine && !message.failed && !message.deleted}<CheckCheck class="sent-check" size={13} />{/if}
+                      {#if message.mine && !message.failed && !message.deleted}{#if message.eventId && pendingIds.has(message.eventId)}<span class="pending-check" title={$t('msg.queuedHint')}><Check size={13} /></span>{:else}<span class="delivered-check" title={$t('msg.deliveredHint')}><CheckCheck class="sent-check" size={13} /></span>{/if}{/if}
                     </span>
                   </div>
                   {#if message.failed}<span class="failed-badge" title={$t('msg.notDeliveredHint')}><TriangleAlert size={11} /> {$t('msg.notDelivered')}</span>{/if}

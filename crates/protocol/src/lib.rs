@@ -230,6 +230,11 @@ pub struct TextMessage {
     /// usato per la cancellazione. `default` per compatibilità con i vecchi client.
     #[serde(default)]
     pub id: [u8; 16],
+    /// Istante di invio secondo il mittente (0 = non dichiarato). Chi riceve
+    /// lo riconduce a una finestra plausibile: un messaggio rimasto in coda
+    /// mostra l'ora in cui è stato scritto, non quella di consegna.
+    #[serde(default)]
+    pub timestamp_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -483,6 +488,7 @@ mod tests {
                 text: text.into(),
                 emoticons: spans,
                 id: [0; 16],
+                timestamp_ms: 0,
             }),
             Ok(())
         );
@@ -498,6 +504,7 @@ mod tests {
                 asset_id: [1; 32],
             }],
             id: [0; 16],
+            timestamp_ms: 0,
         };
         assert_eq!(validate_text_message(&message), Err(TextError::InvalidSpan));
     }

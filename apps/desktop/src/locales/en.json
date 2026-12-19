@@ -100,6 +100,8 @@
   "msg.deletedByYou": "You deleted this message",
   "msg.deletedMessage": "This message was deleted",
   "msg.notDelivered": "Not delivered",
+  "msg.queuedHint": "Waiting: it will be delivered as soon as the contact is reachable",
+  "msg.deliveredHint": "Delivered",
   "msg.notDeliveredHint": "This message did not reach the contact",
   "msg.relayedHint": "Sent via your linked device (no direct secure channel)",
   "details.title": "Details",

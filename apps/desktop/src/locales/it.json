@@ -100,6 +100,8 @@
   "msg.deletedByYou": "Hai eliminato questo messaggio",
   "msg.deletedMessage": "Questo messaggio è stato eliminato",
   "msg.notDelivered": "Non consegnato",
+  "msg.queuedHint": "In attesa: verrà consegnato appena il contatto è raggiungibile",
+  "msg.deliveredHint": "Consegnato",
   "msg.notDeliveredHint": "Questo messaggio non è arrivato al contatto",
   "msg.relayedHint": "Inviato tramite il tuo dispositivo collegato (nessun canale cifrato diretto)",
   "details.title": "Dettagli",

@@ -112,6 +112,14 @@ pub enum SyncOperation {
         until_ms: Option<u64>,
         changed_at_ms: u64,
     },
+    /// Fin dove l'utente ha letto una conversazione (`peer:<id>` o
+    /// `group:<id>`): i non letti sopravvivono al riavvio e sono gli stessi
+    /// su tutti i dispositivi dell'account.
+    SetReadMark {
+        conversation: String,
+        read_at_ms: u64,
+        changed_at_ms: u64,
+    },
 }
 
 /// Byte di record per richiesta Pair/Sync. Il codec cbor di libp2p rifiuta
@@ -258,7 +266,18 @@ impl History {
         CREATE TABLE IF NOT EXISTS notification_mutes (
             conversation TEXT PRIMARY KEY,
             until_ms INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS read_marks (
+            conversation TEXT PRIMARY KEY,
+            read_at_ms INTEGER NOT NULL
         );",
+        )?;
+        // Punto di partenza locale: ciò che c'era prima di questo momento
+        // (cronologia di una versione precedente, o ricevuta da un altro
+        // dispositivo) non diventa "non letto" tutto insieme.
+        connection.execute(
+            "INSERT OR IGNORE INTO read_marks (conversation, read_at_ms) VALUES ('*', ?1)",
+            [now_ms()],
         )?;
         if !column_exists(&connection, "contacts", "account_id")? {
             connection.execute(
@@ -1046,7 +1065,8 @@ impl History {
                     | SyncOperation::SetProfileAvatar { .. }
                     | SyncOperation::UpsertEmoticon { .. }
                     | SyncOperation::DeleteEmoticon { .. }
-                    | SyncOperation::SetNotificationMute { .. } => {
+                    | SyncOperation::SetNotificationMute { .. }
+                    | SyncOperation::SetReadMark { .. } => {
                         result.account_changes.push(record.operation.clone());
                     }
                 }
@@ -1181,6 +1201,54 @@ impl History {
             changed_at_ms: now_ms(),
         })?;
         Ok(true)
+    }
+
+    /// Segna una conversazione come letta fino a `read_at_ms`. Non scrive
+    /// nulla se era già letta fin lì.
+    pub fn set_read_mark(
+        &self,
+        conversation: &str,
+        read_at_ms: u64,
+    ) -> Result<bool, Box<dyn Error>> {
+        let current: Option<u64> = self
+            .connection
+            .query_row(
+                "SELECT read_at_ms FROM read_marks WHERE conversation = ?1",
+                [conversation],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if current.is_some_and(|current| current >= read_at_ms) {
+            return Ok(false);
+        }
+        self.commit_local(SyncOperation::SetReadMark {
+            conversation: conversation.to_owned(),
+            read_at_ms,
+            changed_at_ms: now_ms(),
+        })?;
+        Ok(true)
+    }
+
+    /// Messaggi ricevuti dopo l'ultima lettura, per conversazione
+    /// (`peer:<id>` o `group:<id>`).
+    pub fn unread_counts(&self) -> Result<std::collections::HashMap<String, u64>, Box<dyn Error>> {
+        let mut statement = self.connection.prepare(
+            "SELECT c.conversation, COUNT(*) FROM (
+                 SELECT CASE WHEN peer LIKE 'group:%' THEN peer ELSE 'peer:' || peer END
+                            AS conversation,
+                        timestamp_ms
+                 FROM events
+                 WHERE direction = 'in' AND kind != 'deleted' AND kind NOT LIKE 'group-notice%'
+             ) c
+             LEFT JOIN read_marks r ON r.conversation = c.conversation
+             WHERE c.timestamp_ms > COALESCE(
+                 r.read_at_ms,
+                 (SELECT read_at_ms FROM read_marks WHERE conversation = '*'),
+                 0)
+             GROUP BY c.conversation",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Registra lo stato attuale di questo dispositivo come versione "di
@@ -1587,6 +1655,22 @@ impl History {
                 }
                 true
             }
+            SyncOperation::SetReadMark {
+                conversation,
+                read_at_ms,
+                changed_at_ms,
+            } => {
+                if !self.accept_version(&format!("read:{conversation}"), *changed_at_ms, op_id)? {
+                    return Ok(false);
+                }
+                self.connection.execute(
+                    "INSERT INTO read_marks (conversation, read_at_ms) VALUES (?1, ?2)
+                     ON CONFLICT(conversation) DO UPDATE
+                     SET read_at_ms = MAX(read_at_ms, excluded.read_at_ms)",
+                    params![conversation, read_at_ms],
+                )?;
+                true
+            }
         };
         Ok(applied)
     }
@@ -1711,6 +1795,9 @@ fn replaced_entity(operation: &SyncOperation) -> Option<String> {
         SyncOperation::SetNotificationMute { conversation, .. } => {
             Some(format!("account:mute:{conversation}"))
         }
+        SyncOperation::SetReadMark { conversation, .. } => {
+            Some(format!("account:read:{conversation}"))
+        }
         _ => None,
     }
 }
@@ -1776,6 +1863,11 @@ fn versioned_entity(operation: &mut SyncOperation) -> Option<(String, &mut u64)>
             changed_at_ms,
             ..
         } => Some((format!("mute:{conversation}"), changed_at_ms)),
+        SyncOperation::SetReadMark {
+            conversation,
+            changed_at_ms,
+            ..
+        } => Some((format!("read:{conversation}"), changed_at_ms)),
     }
 }
 
@@ -2206,6 +2298,24 @@ mod tests {
         // Silenziare due volte la stessa chat non scrive due volte.
         assert!(b.set_notification_mute("peer:x", true, None).unwrap());
         assert!(!b.set_notification_mute("peer:x", true, None).unwrap());
+        // I non letti contano ciò che arriva dopo l'ultima lettura, e la
+        // lettura fatta su un dispositivo vale anche sull'altro.
+        let later = now_ms() + 60_000;
+        for history in [&a, &b] {
+            history
+                .record_with_id("u1", "alice", "in", "text", "ciao", later)
+                .unwrap_or_default();
+        }
+        b.apply_sync_records(&a.sync_records_since(0, 100).unwrap())
+            .unwrap();
+        assert_eq!(a.unread_counts().unwrap().get("peer:alice"), Some(&1));
+        assert_eq!(b.unread_counts().unwrap().get("peer:alice"), Some(&1));
+        assert!(a.set_read_mark("peer:alice", later).unwrap());
+        assert!(!a.set_read_mark("peer:alice", later).unwrap());
+        assert!(a.unread_counts().unwrap().is_empty());
+        b.apply_sync_records(&a.sync_records_since(0, 100).unwrap())
+            .unwrap();
+        assert!(b.unread_counts().unwrap().is_empty());
         fs::remove_dir_all(dir).ok();
     }
 

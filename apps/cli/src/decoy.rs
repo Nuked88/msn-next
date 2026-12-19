@@ -194,6 +194,7 @@ pub fn seed_decoy_history(config: &ClientConfig, locale: &str) -> Result<usize, 
                 text: (*text).to_owned(),
                 emoticons: Vec::new(),
                 id,
+                timestamp_ms: 0,
             };
             history.record_with_id(
                 &hex_group_id(&id),

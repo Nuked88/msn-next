@@ -246,6 +246,10 @@ pub enum ClientCommand {
         muted: bool,
         until_ms: Option<u64>,
     },
+    /// L'utente ha letto la conversazione (`peer:<id>` o `group:<id>`).
+    MarkRead {
+        conversation: String,
+    },
     RequestContactLink,
     /// Crea un codice d'invito corto (sostituisce quello precedente).
     CreateInvite,
@@ -342,6 +346,7 @@ impl ClientCommand {
             | Self::RejectAttachment { .. }
             | Self::RequestPendingContactRequests
             | Self::SetNotificationMute { .. }
+            | Self::MarkRead { .. }
             | Self::ImportContactLink { .. }
             | Self::RequestContactLink
             | Self::CreateInvite
@@ -462,6 +467,11 @@ pub struct ClientMessage {
     /// cifrato diretto con il contatto non era disponibile.
     #[serde(default)]
     pub relayed: bool,
+    /// Testo inviato che aspetta ancora la conferma del destinatario (in
+    /// coda perché offline, o appena partito). La conferma è la risposta
+    /// cifrata che il protocollo manda già per ogni messaggio.
+    #[serde(default)]
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -559,6 +569,21 @@ pub enum ClientEvent {
         peer_id: String,
         event_id: String,
         reason: String,
+    },
+    /// Il destinatario ha confermato la ricezione di un testo inviato.
+    MessageDelivered {
+        peer_id: String,
+        event_id: String,
+    },
+    /// Messaggi non letti per conversazione (`peer:<id>` o `group:<id>`):
+    /// all'avvio e quando un altro dispositivo dell'account legge una chat.
+    /// Le conversazioni assenti non hanno non letti.
+    UnreadCounts {
+        counts: HashMap<String, u64>,
+    },
+    /// All'avvio: i testi inviati ancora in coda (destinatario non raggiunto).
+    PendingMessages {
+        event_ids: Vec<String>,
     },
     ContactStatus {
         peer_id: String,
@@ -1361,6 +1386,22 @@ async fn run_node(
                 data_url: Some(data_url),
             });
         }
+    }
+    let _ = events.send(ClientEvent::UnreadCounts {
+        counts: history.unread_counts()?,
+    });
+    let pending_texts = outbox
+        .values()
+        .flatten()
+        .filter_map(|(event, _)| match event {
+            ChatEvent::Text(message) => Some(hex_group_id(&message.id)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if !pending_texts.is_empty() {
+        let _ = events.send(ClientEvent::PendingMessages {
+            event_ids: pending_texts,
+        });
     }
     let _ = events.send(ClientEvent::Ready);
 
@@ -2367,6 +2408,7 @@ impl Node {
                     text,
                     emoticons,
                     id: message_id,
+                    timestamp_ms: now_ms(),
                 };
                 for peer in peers.iter() {
                     record_text(history, peer, "out", &message);
@@ -2610,6 +2652,11 @@ impl Node {
                     notification_mutes.insert(conversation, until_ms);
                 } else {
                     notification_mutes.remove(&conversation);
+                }
+            }
+            Some(ClientCommand::MarkRead { conversation }) => {
+                if let Err(error) = history.set_read_mark(&conversation, now_ms()) {
+                    log::warn!("lettura non registrata: {error}");
                 }
             }
             Some(ClientCommand::SetAutoAcceptExtensions { extensions }) => {
@@ -4211,7 +4258,14 @@ impl Node {
                 {
                     match response {
                         // Consegnato: smetti di tracciarlo.
-                        ProtocolResponse::Ack => {}
+                        ProtocolResponse::Ack => {
+                            if let ChatEvent::Text(message) = &event {
+                                let _ = events.send(ClientEvent::MessageDelivered {
+                                    peer_id: msg_peer.to_string(),
+                                    event_id: hex_group_id(&message.id),
+                                });
+                            }
+                        }
                         // Il destinatario non riesce a decifrare (sessione
                         // persa o sostituita da un nuovo handshake): la
                         // nostra è stale. La scartiamo, rimettiamo il
@@ -4470,6 +4524,7 @@ impl Node {
         let mut emoticons = Vec::<ClientEmoticon>::new();
         let mut removed = Vec::<String>::new();
         let mut mutes_changed = false;
+        let mut read_changed = false;
         for change in changes {
             match change {
                 SyncOperation::SetProfileName { name, .. } => {
@@ -4557,6 +4612,7 @@ impl Node {
                     }
                     mutes_changed = true;
                 }
+                SyncOperation::SetReadMark { .. } => read_changed = true,
                 _ => {}
             }
         }
@@ -4590,6 +4646,12 @@ impl Node {
             let _ = self.events.send(ClientEvent::NotificationMutes {
                 mutes: self.notification_mutes.clone(),
             });
+        }
+        if read_changed {
+            // Letta su un altro dispositivo: i non letti si aggiornano qui.
+            if let Ok(counts) = self.history.unread_counts() {
+                let _ = self.events.send(ClientEvent::UnreadCounts { counts });
+            }
         }
     }
 
@@ -4975,6 +5037,7 @@ impl Node {
                                 text: text.clone(),
                                 emoticons,
                                 id,
+                                timestamp_ms: now_ms(),
                             };
                             let delivered = match parsed {
                                 Some(target_peer)
@@ -5049,6 +5112,7 @@ impl Node {
                                             attachment_mime: None,
                                             event_id: Some(hex_group_id(&id)),
                                             relayed: false,
+                                            pending: false,
                                         },
                                     });
                                     true
@@ -6007,6 +6071,7 @@ impl Node {
                     text: text.clone(),
                     emoticons,
                     id: message_id,
+                    timestamp_ms: now_ms(),
                 };
                 let client_emoticons = client_emoticon_spans(&message);
                 // Contatto non connesso ma un mio dispositivo collegato è online:
@@ -6084,6 +6149,7 @@ impl Node {
                         attachment_mime: None,
                         event_id: Some(hex_group_id(&message_id)),
                         relayed,
+                        pending: !relayed,
                     },
                 });
             }
@@ -6143,6 +6209,7 @@ impl Node {
                         attachment_mime: None,
                         event_id: None,
                         relayed: false,
+                        pending: false,
                     },
                 });
             }
@@ -6745,6 +6812,7 @@ impl Node {
                     text: text.clone(),
                     emoticons: emoticons.clone(),
                     id: group_message_id,
+                    timestamp_ms: now_ms(),
                 };
                 let group_event = ChatEvent::GroupText(GroupTextMessage {
                     group_id: parsed_id,
@@ -7674,6 +7742,7 @@ fn offer_file(
             attachment_mime: Some(offer.manifest.mime.clone()),
             event_id: None,
             relayed: false,
+            pending: false,
         },
     });
     pending_offers.insert(request_id, offer);
@@ -7997,6 +8066,7 @@ fn conversation_page(
                 attachment_mime: attachment.map(|item| item.1),
                 event_id: Some(entry.event_id),
                 relayed: false,
+                pending: false,
             }
         })
         .collect())
@@ -8608,7 +8678,7 @@ fn client_event_from_chat(
                 direction: direction.into(),
                 kind: "text".into(),
                 body: message.text.clone(),
-                timestamp_ms: now_ms(),
+                timestamp_ms: text_timestamp(message, direction),
                 emoticons: message
                     .emoticons
                     .iter()
@@ -8622,6 +8692,7 @@ fn client_event_from_chat(
                 attachment_mime: None,
                 event_id: (message.id != [0u8; 16]).then(|| hex_group_id(&message.id)),
                 relayed: false,
+                pending: false,
             },
         }),
         ChatEvent::Nudge(nudge) => Some(ClientEvent::Message {
@@ -8636,6 +8707,7 @@ fn client_event_from_chat(
                 attachment_mime: None,
                 event_id: None,
                 relayed: false,
+                pending: false,
             },
         }),
         ChatEvent::AttachmentOffer(manifest) => Some(ClientEvent::Message {
@@ -8650,6 +8722,7 @@ fn client_event_from_chat(
                 attachment_mime: Some(manifest.mime.clone()),
                 event_id: None,
                 relayed: false,
+                pending: false,
             },
         }),
         ChatEvent::EmoticonOffer(_) => None,
@@ -10460,14 +10533,27 @@ fn remote_timestamp(claimed_ms: u64, received_at_ms: u64) -> u64 {
     }
 }
 
+/// L'ora da mostrare per un testo: per quelli ricevuti è quella dichiarata dal
+/// mittente (se plausibile), così un messaggio rimasto in coda non prende
+/// l'ora di consegna.
+fn text_timestamp(message: &TextMessage, direction: &str) -> u64 {
+    let now = now_ms();
+    if direction == "in" && message.timestamp_ms != 0 {
+        remote_timestamp(message.timestamp_ms, now)
+    } else {
+        now
+    }
+}
+
 fn record_text(history: &History, peer: &PeerId, direction: &str, message: &TextMessage) {
     match encode_text_history(message) {
         Ok(body) => {
             // Usa l'id condiviso come event_id così mittente e destinatario
             // referenziano lo stesso messaggio per la cancellazione. I messaggi
             // legacy (id azzerato) mantengono un id casuale locale.
+            let timestamp_ms = text_timestamp(message, direction);
             let result = if message.id == [0u8; 16] {
-                history.record(&peer.to_string(), direction, "text", &body, now_ms())
+                history.record(&peer.to_string(), direction, "text", &body, timestamp_ms)
             } else {
                 history.record_with_id(
                     &hex_group_id(&message.id),
@@ -10475,7 +10561,7 @@ fn record_text(history: &History, peer: &PeerId, direction: &str, message: &Text
                     direction,
                     "text",
                     &body,
-                    now_ms(),
+                    timestamp_ms,
                 )
             };
             if let Err(error) = result {
@@ -10500,6 +10586,7 @@ fn decode_text_history(body: &str) -> TextMessage {
             text: body.to_owned(),
             emoticons: Vec::new(),
             id: [0; 16],
+            timestamp_ms: 0,
         })
 }
 
@@ -11507,6 +11594,9 @@ fn refresh_synced_state(
             messages,
         });
     }
+    let _ = events.send(ClientEvent::UnreadCounts {
+        counts: history.unread_counts()?,
+    });
     Ok(())
 }
 
@@ -12370,6 +12460,7 @@ mod tests {
                 asset_id,
             }],
             id: [0; 16],
+            timestamp_ms: 0,
         });
 
         let ClientEvent::Message { message } =
@@ -12491,6 +12582,7 @@ mod tests {
                 text: "ciao".into(),
                 emoticons: vec![],
                 id: [0; 16],
+                timestamp_ms: 0,
             }),
         };
         assert_eq!(validate_envelope(bob, alice, &envelope), Ok(()));
@@ -13095,6 +13187,7 @@ mod tests {
                 text: "segreto".into(),
                 emoticons: vec![],
                 id: [0; 16],
+                timestamp_ms: 0,
             }),
         };
 
@@ -13149,6 +13242,7 @@ mod tests {
                 asset_id: [4; 32],
             }],
             id: [0; 16],
+            timestamp_ms: 0,
         };
 
         assert_eq!(
@@ -14406,6 +14500,46 @@ mod tests {
         fs::remove_dir_all(root).ok();
     }
 
+    /// Un testo inviato nasce "in attesa" e diventa consegnato con la
+    /// conferma che il destinatario manda già; chi riceve vede l'ora di invio.
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(windows, ignore = "il teardown libp2p può bloccare l'harness Windows")]
+    async fn sent_text_is_pending_until_the_recipient_confirms() {
+        let root = test_root("delivered");
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let mut alice = TestNode::start(loopback_config("Alice", &root.join("alice"), None)).await;
+                let mut bob = TestNode::start(loopback_config("Bob", &root.join("bob"), None)).await;
+                connect_pair(&mut alice, &mut bob).await;
+
+                let before = now_ms();
+                alice.send(ClientCommand::SendText {
+                    peer: bob.peer,
+                    text: "arrivato?".into(),
+                });
+                let ClientEvent::Message { message: sent } = alice
+                    .until(|event| matches!(event, ClientEvent::Message { message } if message.direction == "out"))
+                    .await
+                else {
+                    unreachable!()
+                };
+                assert!(sent.pending);
+                let received = bob.until_text("arrivato?").await;
+                assert!(!received.pending);
+                assert!(received.timestamp_ms >= before && received.timestamp_ms <= sent.timestamp_ms + 1);
+                alice
+                    .until(|event| {
+                        matches!(event, ClientEvent::MessageDelivered { event_id, .. } if Some(event_id) == sent.event_id.as_ref())
+                    })
+                    .await;
+                alice.shutdown().await;
+                bob.shutdown().await;
+            })
+            .await;
+        fs::remove_dir_all(root).ok();
+    }
+
     /// Audit #4: con le chiavi del ratchet fuori sincronia ogni messaggio in
     /// arrivo veniva rifiutato fino alla riconnessione. Ora la sessione si
     /// rinegozia e i messaggi arrivano.
@@ -14920,6 +15054,7 @@ mod tests {
                 text: body.into(),
                 emoticons: Vec::new(),
                 id: [id; 16],
+                timestamp_ms: 0,
             })
         };
         let mut outbox = Outbox::new();
@@ -15283,6 +15418,7 @@ mod tests {
             text: "ciao".into(),
             emoticons: vec![],
             id: [0; 16],
+            timestamp_ms: 0,
         });
 
         assert!(event_authorizes_handshake(&presence));

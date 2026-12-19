@@ -279,6 +279,8 @@
 }
 
 .message-meta .sent-check { color: var(--blue); }
+.message-meta .pending-check, .message-meta .delivered-check { display: inline-flex; align-items: center; }
+.message-meta .pending-check { opacity: .55; }
 
 .message-line.file-message .bubble { padding: 5px; }
 .message-line.file-message .message-meta { float: none; display: flex; justify-content: flex-end; margin: 4px 6px 2px; }

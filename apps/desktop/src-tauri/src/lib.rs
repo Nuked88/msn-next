@@ -1001,6 +1001,23 @@ fn node_send_nudge(state: State<'_, NodeState>, peer_id: String) -> Result<(), S
     )
 }
 
+fn valid_conversation(conversation: &str) -> bool {
+    conversation
+        .strip_prefix("peer:")
+        .is_some_and(|peer| parse_peer(peer).is_ok())
+        || conversation.strip_prefix("group:").is_some_and(|group| {
+            group.len() == 32 && group.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
+#[tauri::command(async)]
+fn node_mark_read(state: State<'_, NodeState>, conversation: String) -> Result<(), String> {
+    if !valid_conversation(&conversation) {
+        return Err("invalid conversation".into());
+    }
+    send_command(&state, ClientCommand::MarkRead { conversation })
+}
+
 #[tauri::command(async)]
 fn node_set_notification_mute(
     state: State<'_, NodeState>,
@@ -1008,13 +1025,7 @@ fn node_set_notification_mute(
     muted: bool,
     until_ms: Option<u64>,
 ) -> Result<(), String> {
-    let valid = conversation
-        .strip_prefix("peer:")
-        .is_some_and(|peer| parse_peer(peer).is_ok())
-        || conversation.strip_prefix("group:").is_some_and(|group| {
-            group.len() == 32 && group.bytes().all(|byte| byte.is_ascii_hexdigit())
-        });
-    if !valid {
+    if !valid_conversation(&conversation) {
         return Err("invalid conversation".into());
     }
     send_command(
@@ -2053,6 +2064,7 @@ pub fn run() {
             node_send_text,
             node_send_nudge,
             node_set_notification_mute,
+            node_mark_read,
             node_send_file,
             node_cancel_file_transfers,
             node_accept_attachment,
