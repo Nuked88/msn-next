@@ -3,7 +3,6 @@
 export type LockStatus = {
   enabled: boolean
   locked: boolean
-  duress: boolean
   biometric: boolean
   biometricAvailable: boolean
   lockAfterSecs: number
@@ -19,7 +18,6 @@ export const lockAfterChoices = [0, 60, 300, 900, 3600] as const
 export const disabledLockStatus: LockStatus = {
   enabled: false,
   locked: false,
-  duress: false,
   biometric: false,
   biometricAvailable: false,
   lockAfterSecs: 60,

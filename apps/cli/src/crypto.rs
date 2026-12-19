@@ -563,15 +563,15 @@ fn sign_handshake(
     })
 }
 
-/// Verifica la firma, se c'è. Una firma presente ma sbagliata fa fallire
-/// l'handshake; una assente (client vecchio) lo lascia decidere al chiamante,
-/// che conosce la chiave fissata per quel peer.
+/// Verifica la firma ML-DSA dell'handshake. È obbligatoria: un hello senza
+/// firma viene rifiutato, così nessuno può far scendere lo scambio alla sola
+/// autenticazione classica.
 fn verify_handshake(
     auth: Option<&HandshakeAuth>,
     transcript: &[u8],
 ) -> Result<Option<Vec<u8>>, HybridError> {
     let Some(auth) = auth else {
-        return Ok(None);
+        return Err(HybridError::Authentication);
     };
     if MlDsaIdentity::verify(&auth.ml_dsa_public_key, transcript, &auth.signature) {
         Ok(Some(auth.ml_dsa_public_key.clone()))
@@ -756,15 +756,19 @@ mod tests {
             respond(&client_hello, mallory, bob, &identity(2)).err(),
             Some(HybridError::Authentication)
         );
-        // Anche senza firma (client vecchio) la chiave resta legata ai peer.
-        let mut legacy_hello = client_hello;
-        legacy_hello.auth = None;
-        let (mut server_hello, wrong_peer_key) =
-            respond(&legacy_hello, mallory, bob, &identity(2)).unwrap();
+        // Senza firma l'handshake non parte proprio.
+        let mut unsigned_hello = client_hello.clone();
+        unsigned_hello.auth = None;
+        assert_eq!(
+            respond(&unsigned_hello, alice, bob, &identity(2)).err(),
+            Some(HybridError::Authentication)
+        );
+        let (mut server_hello, _) = respond(&client_hello, alice, bob, &identity(2)).unwrap();
         server_hello.auth = None;
-        let initiator_key = initiator.finish(&server_hello).unwrap();
-
-        assert_ne!(initiator_key.key.as_bytes(), wrong_peer_key.key.as_bytes());
+        assert_eq!(
+            initiator.finish(&server_hello).err(),
+            Some(HybridError::Authentication)
+        );
     }
 
     #[test]
@@ -801,40 +805,6 @@ mod tests {
             respond(&client_hello, alice, bob, &identity(2)).err(),
             Some(HybridError::Authentication)
         );
-    }
-
-    #[test]
-    fn hybrid_handshake_accepts_unsigned_hellos_from_older_clients() {
-        let (alice, bob) = peers();
-        let (initiator, mut client_hello) =
-            HybridInitiator::start(alice, bob, &identity(1), false).unwrap();
-        client_hello.auth = None;
-        let (server_hello, responder_key) =
-            respond(&client_hello, alice, bob, &identity(2)).unwrap();
-        // Nessuna chiave verificata: la decisione passa al chiamante.
-        assert!(responder_key.peer_ml_dsa_key.is_none());
-        let initiator_key = initiator.finish(&server_hello).unwrap();
-        assert_eq!(initiator_key.key.as_bytes(), responder_key.key.as_bytes());
-
-        // Un hello serializzato da un client vecchio (senza i campi nuovi)
-        // si decodifica ancora.
-        #[derive(Serialize)]
-        struct OldHello {
-            version: u16,
-            ml_kem_public_key: Vec<u8>,
-            x25519_public_key: [u8; 32],
-        }
-        let old = cbor4ii::serde::to_vec(
-            Vec::new(),
-            &OldHello {
-                version: client_hello.version,
-                ml_kem_public_key: client_hello.ml_kem_public_key.clone(),
-                x25519_public_key: client_hello.x25519_public_key,
-            },
-        )
-        .unwrap();
-        let decoded: HybridClientHello = cbor4ii::serde::from_slice(&old).unwrap();
-        assert!(decoded.auth.is_none() && !decoded.rekey);
     }
 
     #[test]

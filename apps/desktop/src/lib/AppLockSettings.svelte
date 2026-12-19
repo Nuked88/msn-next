@@ -97,13 +97,10 @@
         </div>
       </div>
       <div class="settings-action-row">
-        {#if status.duress}
-          <button class="secondary-button" onclick={() => mode = 'duress'}>{$t('lock.duress.change')}</button>
-          <button class="danger-button" onclick={() => mode = 'duressRemove'}>{$t('lock.duress.remove')}</button>
-        {:else}
-          <button class="secondary-button" onclick={() => mode = 'duress'}>{$t('lock.duress.set')}</button>
-        {/if}
+        <button class="secondary-button" onclick={() => mode = 'duress'}>{$t('lock.duress.set')}</button>
+        <button class="danger-button" onclick={() => mode = 'duressRemove'}>{$t('lock.duress.remove')}</button>
       </div>
+      <small class="app-lock-duress-hidden">{$t('lock.duress.hidden')}</small>
     </div>
     {#if error}<p class="app-lock-form-error" role="alert">{error}</p>{/if}
   {/if}
@@ -134,6 +131,8 @@
   .app-lock-duress-head small { font-size: 12px; color: var(--muted); line-height: 1.45; }
 
   .app-lock-duress .settings-action-row { margin-top: 10px; }
+
+  .app-lock-duress-hidden { display: block; margin-top: 8px; font-size: 12px; color: var(--muted); line-height: 1.45; }
 
   .app-lock-note { margin-top: 14px; color: var(--faint); font-size: 12px; line-height: 1.4; }
 </style>

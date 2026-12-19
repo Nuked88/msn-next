@@ -32,7 +32,7 @@ A P2P desktop messenger inspired by MSN Messenger. Its goal is to keep text, nud
 - Identify, Kademlia DHT, AutoNAT, DCUtR, and Circuit Relay v2;
 - signed contact links and verification that the public key matches the Peer ID;
 - hybrid Ed25519 + ML-DSA-65 account proof carried in presence, binding each device to its account: a contact's newly linked devices are recognized without a second approval, and an unproven peer still requires explicit consent;
-- hybrid X25519 + ML-KEM-768 application handshake, with the transcript signed by each device's ML-DSA-65 key; the key is pinned at the first signed handshake, and a changed key or a missing signature from a peer that used to sign is rejected (older clients that never signed keep classical authentication);
+- hybrid X25519 + ML-KEM-768 application handshake, with the transcript signed by each device's ML-DSA-65 key; the signature is mandatory, the key is pinned at the first handshake, and a changed key or a missing signature is rejected;
 - application messages encrypted with XChaCha20-Poly1305 and a symmetric ratchet; sessions are renewed with a fresh hybrid handshake every hour or 1,000 messages, so a stolen session state stops working at the next renewal (post-compromise security at renewal granularity, not per message);
 - replay protection and limited support for out-of-order messages;
 - backoff reconnection after a lost connection;

@@ -5,6 +5,7 @@ mod contacts;
 mod crypto;
 mod decoy;
 mod devices;
+mod gate;
 mod history;
 mod images;
 mod invite;
@@ -801,7 +802,7 @@ mod behaviour {
         pub(crate) autonat: autonat::Behaviour,
         pub(crate) relay_client: relay::client::Behaviour,
         pub(crate) relay_server: Toggle<relay::Behaviour>,
-        pub(crate) dcutr: dcutr::Behaviour,
+        pub(crate) dcutr: Toggle<dcutr::Behaviour>,
         pub(crate) ping: ping::Behaviour,
     }
 }
@@ -909,109 +910,152 @@ struct SyncConnections<'a> {
     pending_dht: &'a mut HashMap<kad::QueryId, PeerId>,
 }
 
-fn build_swarm(
-    identity: Keypair,
-    relay_server_enabled: bool,
+/// Come il nodo si mostra in rete.
+struct SwarmOptions {
+    relay_server: bool,
     lan_discovery: bool,
-) -> Result<Swarm<Behaviour>, Box<dyn Error>> {
-    let local_peer_id = PeerId::from(identity.public());
+    /// `Some`: modalità "nascondi il mio IP". Connessioni dirette solo verso
+    /// questi indirizzi di infrastruttura; con i contatti si parla via relay.
+    only_dial: Option<Vec<Multiaddr>>,
+}
+
+fn build_behaviour(
+    key: &Keypair,
+    relay_client: relay::client::Behaviour,
+    options: &SwarmOptions,
+) -> Result<Behaviour, Box<dyn Error + Send + Sync>> {
+    let local_peer_id = PeerId::from(key.public());
+    let relay_server_enabled = options.relay_server;
+    let direct = options.only_dial.is_none();
     let mdns = Toggle::from(
-        lan_discovery
+        (options.lan_discovery && direct)
             .then(|| mdns::tokio::Behaviour::new(mdns::Config::default(), local_peer_id))
             .transpose()?,
     );
-
-    Ok(libp2p::SwarmBuilder::with_existing_identity(identity)
-        .with_tokio()
-        .with_tcp(
-            tcp::Config::default().nodelay(true),
-            noise::Config::new,
-            yamux::Config::default,
-        )?
-        .with_quic()
-        .with_relay_client(noise::Config::new, yamux::Config::default)?
-        .with_behaviour(move |key, relay_client| {
-            let mut kad = kad::Behaviour::with_config(
+    let mut kad = kad::Behaviour::with_config(
+        local_peer_id,
+        kad::store::MemoryStore::new(local_peer_id),
+        kad::Config::new(StreamProtocol::new("/msnnext/kad/1")),
+    );
+    if relay_server_enabled {
+        kad.set_mode(Some(kad::Mode::Server));
+    }
+    Ok(Behaviour {
+        chat: request_response::cbor::Behaviour::new(
+            [(
+                StreamProtocol::new("/msnnext/chat/1"),
+                ProtocolSupport::Full,
+            )],
+            request_response::Config::default(),
+        ),
+        secure_chat: request_response::cbor::Behaviour::new(
+            [(
+                StreamProtocol::new("/msnnext/chat/2"),
+                ProtocolSupport::Full,
+            )],
+            request_response::Config::default().with_request_timeout(ATTACHMENT_DECISION_TIMEOUT),
+        ),
+        handshake: request_response::cbor::Behaviour::new(
+            [(
+                StreamProtocol::new("/msnnext/handshake/1"),
+                ProtocolSupport::Full,
+            )],
+            request_response::Config::default(),
+        ),
+        devices: request_response::cbor::Behaviour::new(
+            [(
+                StreamProtocol::new("/msnnext/devices/1"),
+                ProtocolSupport::Full,
+            )],
+            request_response::Config::default(),
+        ),
+        // Il mininodo trova gli inviti nella DHT ma non ne accetta.
+        invite: request_response::cbor::Behaviour::new(
+            [(
+                StreamProtocol::new("/msnnext/invite/1"),
+                if relay_server_enabled {
+                    ProtocolSupport::Outbound
+                } else {
+                    ProtocolSupport::Full
+                },
+            )],
+            request_response::Config::default(),
+        ),
+        mdns,
+        identify: identify::Behaviour::new(identify::Config::new(
+            "/msnnext/id/1".into(),
+            key.public(),
+        )),
+        kad,
+        autonat: autonat::Behaviour::new(local_peer_id, autonat::Config::default()),
+        relay_client,
+        relay_server: Toggle::from(relay_server_enabled.then(|| {
+            relay::Behaviour::new(
                 local_peer_id,
-                kad::store::MemoryStore::new(local_peer_id),
-                kad::Config::new(StreamProtocol::new("/msnnext/kad/1")),
-            );
-            if relay_server_enabled {
-                kad.set_mode(Some(kad::Mode::Server));
-            }
-            Behaviour {
-                chat: request_response::cbor::Behaviour::new(
-                    [(
-                        StreamProtocol::new("/msnnext/chat/1"),
-                        ProtocolSupport::Full,
-                    )],
-                    request_response::Config::default(),
-                ),
-                secure_chat: request_response::cbor::Behaviour::new(
-                    [(
-                        StreamProtocol::new("/msnnext/chat/2"),
-                        ProtocolSupport::Full,
-                    )],
-                    request_response::Config::default()
-                        .with_request_timeout(ATTACHMENT_DECISION_TIMEOUT),
-                ),
-                handshake: request_response::cbor::Behaviour::new(
-                    [(
-                        StreamProtocol::new("/msnnext/handshake/1"),
-                        ProtocolSupport::Full,
-                    )],
-                    request_response::Config::default(),
-                ),
-                devices: request_response::cbor::Behaviour::new(
-                    [(
-                        StreamProtocol::new("/msnnext/devices/1"),
-                        ProtocolSupport::Full,
-                    )],
-                    request_response::Config::default(),
-                ),
-                // Il mininodo trova gli inviti nella DHT ma non ne accetta.
-                invite: request_response::cbor::Behaviour::new(
-                    [(
-                        StreamProtocol::new("/msnnext/invite/1"),
-                        if relay_server_enabled {
-                            ProtocolSupport::Outbound
-                        } else {
-                            ProtocolSupport::Full
-                        },
-                    )],
-                    request_response::Config::default(),
-                ),
-                mdns,
-                identify: identify::Behaviour::new(identify::Config::new(
-                    "/msnnext/id/1".into(),
-                    key.public(),
-                )),
-                kad,
-                autonat: autonat::Behaviour::new(local_peer_id, autonat::Config::default()),
-                relay_client,
-                relay_server: Toggle::from(relay_server_enabled.then(|| {
-                    relay::Behaviour::new(
-                        local_peer_id,
-                        relay::Config {
-                            max_circuit_bytes: RELAY_MAX_CIRCUIT_BYTES,
-                            max_circuit_duration: RELAY_MAX_CIRCUIT_DURATION,
-                            max_circuits_per_peer: RELAY_MAX_CIRCUITS_PER_PEER,
-                            max_circuits: RELAY_MAX_CIRCUITS,
-                            max_reservations: RELAY_MAX_RESERVATIONS,
-                            ..relay::Config::default()
-                        },
-                    )
-                })),
-                dcutr: dcutr::Behaviour::new(local_peer_id),
-                ping: ping::Behaviour::new(ping::Config::new()),
-            }
+                relay::Config {
+                    max_circuit_bytes: RELAY_MAX_CIRCUIT_BYTES,
+                    max_circuit_duration: RELAY_MAX_CIRCUIT_DURATION,
+                    max_circuits_per_peer: RELAY_MAX_CIRCUITS_PER_PEER,
+                    max_circuits: RELAY_MAX_CIRCUITS,
+                    max_reservations: RELAY_MAX_RESERVATIONS,
+                    ..relay::Config::default()
+                },
+            )
+        })),
+        // Il passaggio a una connessione diretta rivelerebbe l'IP al
+        // contatto: in modalità nascosta non si tenta nemmeno.
+        dcutr: Toggle::from(direct.then(|| dcutr::Behaviour::new(local_peer_id))),
+        ping: ping::Behaviour::new(ping::Config::new()),
+    })
+}
+
+fn build_swarm(
+    identity: Keypair,
+    options: SwarmOptions,
+) -> Result<Swarm<Behaviour>, Box<dyn Error>> {
+    let builder = libp2p::SwarmBuilder::with_existing_identity(identity).with_tokio();
+    let Some(allowed) = options.only_dial.clone() else {
+        return Ok(builder
+            .with_tcp(
+                tcp::Config::default().nodelay(true),
+                noise::Config::new,
+                yamux::Config::default,
+            )?
+            .with_quic()
+            .with_relay_client(noise::Config::new, yamux::Config::default)?
+            .with_behaviour(|key, relay_client| build_behaviour(key, relay_client, &options))?
+            .with_swarm_config(|config| config.with_idle_connection_timeout(CHAT_IDLE_TIMEOUT))
+            .build());
+    };
+    use libp2p::core::{muxing::StreamMuxerBox, upgrade::Version};
+    use libp2p::Transport as _;
+    let quic_allowed = allowed.clone();
+    Ok(builder
+        .with_other_transport(|key| {
+            Ok::<_, Box<dyn Error + Send + Sync>>(gate::Gated::new(
+                tcp::tokio::Transport::new(tcp::Config::default().nodelay(true))
+                    .upgrade(Version::V1Lazy)
+                    .authenticate(noise::Config::new(key)?)
+                    .multiplex(yamux::Config::default())
+                    .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)))
+                    .boxed(),
+                allowed,
+            ))
         })?
+        .with_other_transport(|key| {
+            gate::Gated::new(
+                libp2p::quic::tokio::Transport::new(libp2p::quic::Config::new(key))
+                    .map(|(peer, connection), _| (peer, StreamMuxerBox::new(connection)))
+                    .boxed(),
+                quic_allowed,
+            )
+        })?
+        .with_relay_client(noise::Config::new, yamux::Config::default)?
+        .with_behaviour(|key, relay_client| build_behaviour(key, relay_client, &options))?
         .with_swarm_config(|config| config.with_idle_connection_timeout(CHAT_IDLE_TIMEOUT))
         .build())
 }
 
-/// Logger della CLI: i messaggi del nodo su stdout, avvisi ed errori su
-/// stderr. Le librerie (libp2p) restano silenziose come prima.
 struct CliLogger;
 
 impl log::Log for CliLogger {
@@ -1116,10 +1160,29 @@ async fn run_node(
         .account_root()?
         .filter(|root| root.clone().sanitize());
     let account_proof = own_account_proof(&account_root, local_peer_id);
-    let mut swarm = build_swarm(identity, args.relay_server, args.lan_discovery)?;
+    // "Nascondi il mio IP": nessun ascolto diretto e chiamate solo verso
+    // relay e bootstrap. Senza un relay configurato non avrebbe senso.
+    let hide_ip = args.hides_ip();
+    let mut swarm = build_swarm(
+        identity,
+        SwarmOptions {
+            relay_server: args.relay_server,
+            lan_discovery: args.lan_discovery,
+            only_dial: hide_ip.then(|| {
+                args.relays
+                    .iter()
+                    .chain(&args.bootstrap)
+                    .chain(&args.connect)
+                    .cloned()
+                    .collect()
+            }),
+        },
+    )?;
 
-    swarm.listen_on(args.listen.clone())?;
-    swarm.listen_on(args.listen_tcp.clone())?;
+    if !hide_ip {
+        swarm.listen_on(args.listen.clone())?;
+        swarm.listen_on(args.listen_tcp.clone())?;
+    }
     if let Some(address) = args.connect.clone() {
         swarm.dial(address)?;
     }
@@ -3269,7 +3332,10 @@ impl Node {
                 let trusted = args.relay_server
                     || infrastructure_peers.contains(&peer_id)
                     || known_contacts.contains(&peer_id);
-                if trusted && swarm.external_addresses().count() < MAX_EXTERNAL_ADDRESSES {
+                if trusted
+                    && !args.hides_ip()
+                    && swarm.external_addresses().count() < MAX_EXTERNAL_ADDRESSES
+                {
                     swarm.add_external_address(info.observed_addr);
                 }
             }
@@ -9100,10 +9166,9 @@ impl Handshakes {
     }
 }
 
-/// Fissa la chiave ML-DSA di un peer al primo handshake firmato e poi la
-/// esige: un peer che cambia chiave, o che smette di firmare dopo averlo
-/// fatto (downgrade), viene rifiutato. I peer che non hanno mai firmato
-/// (client vecchi) restano accettati con la sola autenticazione classica.
+/// Fissa la chiave ML-DSA di un peer al primo handshake e poi la esige: un
+/// peer che cambia chiave viene rifiutato. La firma è obbligatoria, quindi
+/// un handshake senza chiave verificata non viene mai accettato.
 fn pin_pq_identity(history: &History, peer: PeerId, key: Option<&[u8]>) -> Result<(), String> {
     let peer = peer.to_string();
     let pinned = history
@@ -9116,12 +9181,7 @@ fn pin_pq_identity(history: &History, peer: PeerId, key: Option<&[u8]>) -> Resul
         (None, Some(key)) => history
             .pin_pq_identity(&peer, key)
             .map_err(|error| error.to_string()),
-        (None, None) => {
-            log::warn!(
-                "{peer} non firma l'handshake: client vecchio, solo autenticazione classica"
-            );
-            Ok(())
-        }
+        (None, None) => Err("handshake senza firma ML-DSA".into()),
     }
 }
 
@@ -12352,6 +12412,9 @@ pub struct ClientConfig {
     /// macchina ogni nodo vedrebbe quelli degli altri test in parallelo e la
     /// DHT si riempirebbe di peer estranei (e poi spenti).
     lan_discovery: bool,
+    /// "Nascondi il mio IP": con i contatti si parla solo attraverso il
+    /// relay, mai con una connessione diretta.
+    hide_ip: bool,
     identity: PathBuf,
     identity_bytes: Option<Vec<u8>>,
     ml_dsa_seed: Option<[u8; 32]>,
@@ -12377,6 +12440,19 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
+    /// Attiva "nascondi il mio IP": niente connessioni dirette con i
+    /// contatti, tutto passa dal relay (più lento, soprattutto per i file).
+    pub fn with_hide_ip(mut self, hide_ip: bool) -> Self {
+        self.hide_ip = hide_ip;
+        self
+    }
+
+    /// La modalità vale solo per un client con almeno un relay: senza, non
+    /// potrebbe parlare con nessuno.
+    fn hides_ip(&self) -> bool {
+        self.hide_ip && !self.relay_server && !self.relays.is_empty()
+    }
+
     pub fn with_identity_bytes(
         mut self,
         bytes: Vec<u8>,
@@ -12438,6 +12514,7 @@ impl ClientConfig {
             relays,
             relay_server: false,
             lan_discovery: true,
+            hide_ip: false,
             identity: data_dir.join("identity.key"),
             identity_bytes: None,
             ml_dsa_seed: None,
@@ -12519,6 +12596,7 @@ impl ClientConfig {
             relays,
             relay_server,
             lan_discovery: true,
+            hide_ip: false,
             identity,
             identity_bytes: None,
             ml_dsa_seed: None,
@@ -13520,7 +13598,15 @@ mod tests {
         let identity = Keypair::generate_ed25519();
         let expected_peer = PeerId::from(identity.public());
 
-        let swarm = build_swarm(identity, false, true).unwrap();
+        let swarm = build_swarm(
+            identity,
+            SwarmOptions {
+                relay_server: false,
+                lan_discovery: true,
+                only_dial: None,
+            },
+        )
+        .unwrap();
 
         assert_eq!(*swarm.local_peer_id(), expected_peer);
     }
@@ -14212,8 +14298,8 @@ mod tests {
         let first = crypto::MlDsaIdentity::from_seed(&[1; 32]).unwrap();
         let other = crypto::MlDsaIdentity::from_seed(&[2; 32]).unwrap();
 
-        // Client vecchio mai visto firmare: accettato.
-        assert!(pin_pq_identity(&history, peer, None).is_ok());
+        // Senza firma non si accetta nessuno, nemmeno al primo contatto.
+        assert!(pin_pq_identity(&history, peer, None).is_err());
         // Primo handshake firmato: la chiave si fissa.
         assert!(pin_pq_identity(&history, peer, Some(first.public_key())).is_ok());
         assert!(pin_pq_identity(&history, peer, Some(first.public_key())).is_ok());
@@ -14761,6 +14847,46 @@ mod tests {
                 alice.until_text("dopo la sessione persa").await;
                 alice.shutdown().await;
                 bob.shutdown().await;
+            })
+            .await;
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// "Nascondi il mio IP": due client che non ascoltano e non chiamano
+    /// nessuno direttamente si parlano lo stesso, attraverso il relay.
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(windows, ignore = "il teardown libp2p può bloccare l'harness Windows")]
+    async fn hidden_ip_clients_talk_through_the_relay() {
+        let root = test_root("hidden-ip");
+        let relay_port = available_udp_port();
+        let relay_listen: Multiaddr = format!("/ip4/127.0.0.1/udp/{relay_port}/quic-v1")
+            .parse()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let mut relay_config =
+                    loopback_config("Mininodo", &root.join("relay"), Some(relay_listen.clone()));
+                relay_config.relay_server = true;
+                let relay = TestNode::start(relay_config).await;
+                let relay_address = relay_listen.clone().with(Protocol::P2p(relay.peer));
+                let client = |name: &str| {
+                    let mut config = loopback_config(name, &root.join(name), None);
+                    config.bootstrap = vec![relay_address.clone()];
+                    config.relays = vec![relay_address.clone()];
+                    config.with_hide_ip(true)
+                };
+                let mut alice = TestNode::start(client("alice")).await;
+                let mut bob = TestNode::start(client("bob")).await;
+                connect_pair(&mut alice, &mut bob).await;
+                alice.send(ClientCommand::SendText {
+                    peer: bob.peer,
+                    text: "passo dal relay".into(),
+                });
+                bob.until_text("passo dal relay").await;
+                alice.shutdown().await;
+                bob.shutdown().await;
+                relay.shutdown().await;
             })
             .await;
         fs::remove_dir_all(root).ok();
@@ -15769,7 +15895,15 @@ mod tests {
 
     #[tokio::test]
     async fn mininode_serves_the_dht() {
-        let swarm = build_swarm(Keypair::generate_ed25519(), true, true).unwrap();
+        let swarm = build_swarm(
+            Keypair::generate_ed25519(),
+            SwarmOptions {
+                relay_server: true,
+                lan_discovery: true,
+                only_dial: None,
+            },
+        )
+        .unwrap();
         let relay_peer = PeerId::from(Keypair::generate_ed25519().public());
         let relay = format!("/dns4/relay.example.com/tcp/4001/p2p/{relay_peer}")
             .parse::<Multiaddr>()

@@ -108,7 +108,6 @@ impl AppLockState {
 pub struct LockStatus {
     enabled: bool,
     locked: bool,
-    duress: bool,
     biometric: bool,
     biometric_available: bool,
     lock_after_secs: u32,
@@ -188,6 +187,20 @@ fn hash_pin(pin: &str) -> PinHash {
     PinHash {
         salt: BASE64.encode(salt),
         hash: BASE64.encode(derive(pin, &salt)),
+    }
+}
+
+/// Un hash che nessun PIN può produrre, indistinguibile da uno vero: occupa
+/// il posto del PIN di emergenza quando non è impostato, così chi legge
+/// `app-lock.json` non può sapere se esiste.
+fn placeholder_hash() -> PinHash {
+    let mut salt = [0u8; 16];
+    let mut hash = [0u8; 32];
+    OsRng.fill_bytes(&mut salt);
+    OsRng.fill_bytes(&mut hash);
+    PinHash {
+        salt: BASE64.encode(salt),
+        hash: BASE64.encode(hash),
     }
 }
 
@@ -322,7 +335,14 @@ pub async fn app_lock_status(
     app: AppHandle,
     lock: State<'_, AppLockState>,
 ) -> Result<LockStatus, String> {
-    let config = read_config(&data_dir(&app)?)?;
+    let dir = data_dir(&app)?;
+    let mut config = read_config(&dir)?;
+    // File scritti da versioni precedenti: senza il campo si capiva che il
+    // PIN di emergenza non c'era.
+    if config.pin.is_some() && config.duress.is_none() {
+        config.duress = Some(placeholder_hash());
+        write_config(&dir, &config)?;
+    }
     let probe = app.clone();
     let biometric_available = blocking(move || Ok(biometric_available(&probe))).await?;
     let enabled = config.pin.is_some();
@@ -332,7 +352,6 @@ pub async fn app_lock_status(
     Ok(LockStatus {
         enabled,
         locked: enabled && lock.is_locked(),
-        duress: config.duress.is_some(),
         biometric: config.biometric && biometric_available,
         biometric_available,
         lock_after_secs: config.lock_after_secs,
@@ -370,6 +389,9 @@ pub async fn app_lock_set_pin(
             return Err("the PIN must differ from the emergency PIN".into());
         }
         config.pin = Some(hash_pin(&pin));
+        if config.duress.is_none() {
+            config.duress = Some(placeholder_hash());
+        }
         write_config(&dir, &config)
     })
     .await
@@ -421,7 +443,9 @@ pub async fn app_lock_set_duress(
         if duress.as_deref() == Some(current.as_str()) {
             return Err("the emergency PIN must differ from the app PIN".into());
         }
-        config.duress = duress.as_deref().map(hash_pin);
+        // Togliere il PIN di emergenza lascia nel file un hash casuale: da
+        // fuori non si distingue da uno impostato.
+        config.duress = Some(duress.as_deref().map_or_else(placeholder_hash, hash_pin));
         write_config(&dir, &config)
     })
     .await

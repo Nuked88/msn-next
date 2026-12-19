@@ -162,6 +162,9 @@ struct NodeConfig {
     name: String,
     connect: Option<String>,
     relay: Option<String>,
+    /// "Nascondi il mio IP": con i contatti solo attraverso il relay.
+    #[serde(default)]
+    hide_ip: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -829,7 +832,9 @@ async fn node_start(
         .ok_or_else(|| "account key unavailable".to_owned())?;
     let account_key_dir = data_dir.clone();
     let profile_dir = data_dir.clone();
+    let hide_ip = config.hide_ip;
     let client_config = ClientConfig::desktop(config.name, data_dir, config.connect, config.relay)
+        .map(|config| config.with_hide_ip(hide_ip))
         .and_then(|config| config.with_identity_bytes(identity.classic, identity.ml_dsa_seed))
         .map(|config| {
             config.with_account_key(account_key, move |key| {
