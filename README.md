@@ -4,20 +4,27 @@ A P2P desktop messenger inspired by MSN Messenger. Its goal is to keep text, nud
 
 > ⚠️ **Experimental software — not for sensitive use.** This project is still under active development, is not fully functional or security-audited, and must not be relied on for confidential, important, or production communications or data. Expect bugs, incomplete features, compatibility problems, and potentially breaking changes.
 
-> Current status: **development alpha**. The GUI starts and can be used to try connections and messages, but it is not yet a reliable release. Emoticons and attachments now have confirmations tied to the core result, but still require end-to-end testing between two installed applications.
+> Current status: **development alpha**. Desktop (Windows, macOS, Linux) and Android builds are published and used for day-to-day testing, but this is not yet a reliable release. Most flows are covered by multi-node tests over loopback; long-running tests between installed applications on real networks are still thin.
 
 ## Current progress
 
 ### Desktop application
 
 - single Tauri 2 + Svelte application with an integrated Rust core and no separate CLI process;
-- MSN-inspired UI with online/offline contacts, chats, search, and unread counts;
+- MSN-inspired UI with online/offline contacts, a unified chat list, and unread counts that persist and sync between own devices;
+- Android app (APK with in-app updates), with a foreground service that keeps it connected in the background and can be turned off;
+- replies with a quote, reactions, message editing within 15 minutes, delete for everyone, and a typing indicator (1:1 only, can be turned off);
+- sent messages show a single tick while queued and a double tick once the recipient's device confirmed them; there are no read receipts;
+- search across contacts and the text of saved messages, jumping to the message found;
+- one draft per conversation; an image pasted into the composer is sent as an attachment after a confirmation;
+- blocking a contact keeps the chat but cuts the link, and can be undone; removing a contact deletes the chat and blocks too;
+- app lock with PIN, biometrics where available, and an emergency PIN that opens decoy chats;
 - persistent Light, Dark, and System themes;
 - main window closes to the tray, with commands to reopen or truly quit the app;
 - signed updates checked at startup and every five hours, with downloads started only by the user;
 - onboarding, adding contacts through `msnnext://add/...` links, rendered QR codes, and QR scanning from images;
 - native file and image picker plus drag and drop;
-- persistent group chats with up to 32 participants, routed through individual encrypted channels;
+- persistent group chats with up to 32 participants, routed through individual encrypted channels; the owner forwards messages between members who are not each other's contacts, and members who are offline receive them later;
 - one conversation per contact: every linked device of that contact shares the same chat;
 - contacts, history, and identity persist across restarts;
 - multi-device linking through a one-time QR/code, with a distinct Peer ID for every installation;
@@ -50,8 +57,8 @@ A P2P desktop messenger inspired by MSN Messenger. Its goal is to keep text, nud
 - profile-configurable sent and received image previews;
 - limits and validation for PNG, JPEG, GIF, and WebP emoticons;
 - encrypted, rate-limited nudges;
-- desktop identity in the operating-system keystore, with automatic migration from the previous `identity.key`;
-- encrypted incremental log with cursors, deduplication, and tombstones to synchronize contacts, history, and groups; attachments remain local;
+- desktop identity in the operating-system keystore, with automatic migration from the previous `identity.key`; on Android the identity file is wrapped by a non-exportable Android Keystore key;
+- encrypted incremental log with cursors, deduplication, and tombstones to synchronize contacts, history, groups, edits, reactions, read marks, and blocks; attachment files are not copied everywhere, but one that is missing locally is fetched on demand from another own device that is online;
 - password-encrypted backups to recover account, contacts, and history on a new PC; restoring retains a distinct local Peer ID;
 - Ed25519- and ML-DSA-65-signed v2 contact links; QR uses a compact Ed25519-signed v3 card because an ML-DSA-65 signature does not fit in one QR code, while retaining v1 card support;
 - restrictive WebView CSP and a fingerprint displayed in the GUI;
@@ -67,8 +74,9 @@ A P2P desktop messenger inspired by MSN Messenger. Its goal is to keep text, nud
 - sending and receiving text messages;
 - text history and contact list after a restart;
 - synchronizing contacts, messages, groups, renames, and deletions while at least two account devices are online;
+- text messages to an offline contact through the relay mailbox;
 - basic nudge with web-window animation;
-- generating Windows MSI and NSIS installers.
+- release bundles for Windows, macOS, Linux (x64 and ARM64), and Android.
 
 Reconnection stability has improved and was manually tested with two local cores, including a restart, but still needs long-running testing with two installed applications on different real networks.
 
@@ -98,25 +106,26 @@ The original file sent is not copied into the msnnext archive: it is read in chu
 
 ### Group chats
 
-- creation, local history, messages, and attachments work by sending separately to each online participant;
-- owner, administrators, and members have a persistent hierarchy; owners and administrators can apply mutes, temporary bans, and permanent bans;
-- offline delivery does not yet exist: anyone disconnected at the time does not receive the message;
-- nudges and subsequent participant editing are not yet available in group chats.
+- text is queued for members who are offline and also goes through the relay mailbox; a file waits for an offline member only while the sender's app stays open, and does not reach members who are not the sender's contacts;
+- owner, administrators, and members have a persistent hierarchy; owners and administrators can apply mutes, temporary bans, and permanent bans; the owner can add and remove members, and anyone can leave;
+- a message sent to a linked device that has not synchronized the group yet is rejected as an unknown group;
+- nudges are not available in group chats.
 
 ### Connection and presence
 
 - automatic reconnection still needs long-running tests on two PCs and different networks;
 - hole punching and relay fallback have not been tested across two real NATs;
 - there is only one preconfigured public relay, so there is currently no redundancy if the VPS is unavailable;
-- offline messages cover text, group text, and deletions only: files, nudges, and custom emoticon images still need both sides online, and a contact receives them only after one secure session (that is when mailbox keys are exchanged);
+- offline messages cover text, group text, edits, reactions, and deletions only: files, nudges, and custom emoticon images still need both sides online, and a contact receives them only after one secure session (that is when mailbox keys are exchanged); the double tick appears only once both sides are online together, because the mailbox carries no receipts;
 - the mininode coordinates reachability and relay but does not retain synchronized data; without overlapping online time between two devices, no synchronization occurs;
 - multi-device pairing and synchronization still need testing on two real installations behind different NATs;
-- avatar, personal name, groups, contact rename, and contact removal are available; personal status and blocking remain incomplete.
+- on Android the background service and the Keystore wrapping have been built but not yet verified on a range of real phones; on macOS the identity still relies on a key derived from the hardware UUID.
 
 ### Nudges and UX
 
 - nudges move the native window, with WebView fallback, and have a disableable sound;
-- settings, accessibility, and complete notification control are still missing.
+- attachments pulled from another own device have no progress indicator yet, and image previews trigger that download automatically;
+- a full accessibility pass is still missing.
 
 ### Security work remaining
 
@@ -133,7 +142,7 @@ The original file sent is not copied into the msnnext archive: it is read in chu
 3. Run extended connection, disconnection, and reconnection tests with two installed applications.
 4. Complete native nudge, sound, presence, avatar, and contact management.
 5. Test multi-device pairing, bootstrap, relay, and hole punching on real networks.
-6. Strengthen key storage on mobile and macOS, CSP, and identity verification.
+6. Strengthen key storage on macOS and iOS, and identity verification.
 
 ## Structure
 
@@ -142,7 +151,7 @@ apps/cli                 Rust core and CLI client
 apps/desktop             Svelte GUI
 apps/desktop/src-tauri   Tauri desktop backend
 crates/protocol          shared events and formats
-prototypes/web           old prototype, not a production application
+services/mininode        public bootstrap, relay, and offline mailbox node
 ```
 
 ## Starting the desktop app
@@ -204,13 +213,13 @@ On macOS, from the repository root, double-click `BUILD.command` or run:
 
 This produces a native DMG for the current Mac. To create the same universal Intel/Apple Silicon DMG as the GitHub workflow, pass `--universal`; to reuse `node_modules`, pass `--skip-install`. If it finds `~/.tauri/msnnext-updater.key`, the script asks for the password to sign the updater archive too; pressing Enter still creates the DMG without that archive. Local builds are ad-hoc signed but not notarized by Apple.
 
-Windows, Linux, and macOS releases must be built on their respective operating systems. Android is not yet included: it requires initializing the Tauri mobile project and adapting native desktop functionality.
+Windows, Linux, and macOS releases must be built on their respective operating systems. The Android APK is built by the GitHub workflow; for a local build run `tauri android init` and then `scripts/patch-android-project.sh`.
 
 ### Cross-platform builds on GitHub
 
-The `Build release bundles` workflow compiles NSIS on Windows, DEB/AppImage on Linux, and a universal Intel/Apple Silicon DMG on macOS. On pull requests it retains packages as artifacts without signing keys; when manually started from the **Actions** tab, it publishes a complete GitHub release with installers, signatures, and `latest.json` for the integrated updater.
+The `Build release bundles` workflow compiles NSIS on Windows, DEB/AppImage on Linux (x64 and ARM64), a universal Intel/Apple Silicon DMG on macOS, and the Android APK. It runs only when manually started from the **Actions** tab, and publishes a complete GitHub release with installers, signatures, and `latest.json` for the integrated updater.
 
-On Android the Tauri updater cannot install packages, so the workflow also signs the APK with the same key and adds an `android-aarch64` entry to `latest.json`. The Android app checks that entry, downloads the APK, verifies its signature and opens the system installer (Android also requires the APK to be signed with the same keystore as the installed app). The generated Gradle project is patched by `scripts/patch-android-project.sh` (install permission and FileProvider cache path); run it after `tauri android init` for local builds too.
+On Android the Tauri updater cannot install packages, so the workflow also signs the APK with the same key and adds an `android-aarch64` entry to `latest.json`. The Android app checks that entry, downloads the APK, verifies its signature and opens the system installer (Android also requires the APK to be signed with the same keystore as the installed app). The generated Gradle project is patched by `scripts/patch-android-project.sh` (install permission, FileProvider cache path, keyboard and inset handling, and the background service); run it after `tauri android init` for local builds too.
 
 Updates are verified by the client with the public key included in the app. The private key must not enter the repository: GitHub Actions reads it from the `TAURI_SIGNING_PRIVATE_KEY` secret. A recovery copy of the current key is stored locally in `~/.tauri/msnnext-updater.key` with user-only permissions. For a signed local build, set `TAURI_SIGNING_PRIVATE_KEY` to that file’s path; without the key, use the development override shown above.
 
