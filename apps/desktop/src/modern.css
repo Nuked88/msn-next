@@ -1908,3 +1908,95 @@
 /* Pulsanti delle impostazioni fuori dai riquadri (Aggiornamenti, Dispositivi):
    il margine in alto era azzerato e "Controlla ora" toccava la linea sopra. */
 .settings-panel > .settings-action-row { margin-top: 16px; }
+
+/* Risposta citata, reazioni, modifica, "sta scrivendo" */
+.bubble .reply-quote {
+  display: block;
+  width: 100%;
+  margin: 0 0 5px;
+  padding: 4px 8px;
+  border: 0;
+  border-left: 3px solid var(--blue);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--surface-sunken) 75%, transparent);
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.66rem;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+.bubble .reply-quote strong { display: block; color: var(--blue); font-size: 0.62rem; }
+.bubble .reply-quote span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.message-line.mine .bubble .reply-quote {
+  border-left-color: color-mix(in srgb, var(--on-accent) 80%, transparent);
+  background: color-mix(in srgb, var(--on-accent) 16%, transparent);
+  color: color-mix(in srgb, var(--on-accent) 88%, transparent);
+}
+.message-line.mine .bubble .reply-quote strong { color: var(--on-accent); }
+.message-line.jump-highlight .bubble { box-shadow: 0 0 0 2px var(--blue); transition: box-shadow .2s; }
+.message-meta .edited-mark { font-style: italic; }
+
+.reaction-row { display: flex; flex-wrap: wrap; gap: 4px; margin: 3px 6px 0; }
+.message-line.mine .reaction-row { justify-content: flex-end; }
+.reaction-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.72rem;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.reaction-chip span { color: var(--muted); font-size: 0.6rem; }
+.reaction-chip.mine { border-color: var(--blue); background: color-mix(in srgb, var(--blue) 14%, var(--surface)); }
+
+.popup-menu .reaction-picker { display: flex; justify-content: space-between; gap: 2px; padding: 4px 6px 6px; border-bottom: 1px solid var(--line); margin-bottom: 4px; }
+.popup-menu .reaction-picker button {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 50%;
+  font-size: 1.05rem;
+  line-height: 1;
+  text-align: center;
+  justify-content: center;
+}
+.popup-menu .reaction-picker button.chosen { background: color-mix(in srgb, var(--blue) 18%, transparent); }
+
+.compose-context {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
+  padding: 6px 8px 6px 10px;
+  border-left: 3px solid var(--blue);
+  border-radius: 9px;
+  background: var(--surface-sunken);
+  color: var(--blue);
+}
+.compose-context p { flex: 1; min-width: 0; margin: 0; font-size: 0.66rem; line-height: 1.35; }
+.compose-context p strong { display: block; color: var(--blue); font-size: 0.62rem; }
+.compose-context p span { display: block; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+.compose-context button { display: inline-flex; padding: 4px; border: 0; border-radius: 50%; background: transparent; color: var(--muted); cursor: pointer; }
+.compose-context button:hover { background: color-mix(in srgb, var(--text) 8%, transparent); }
+
+.typing-line { display: flex; align-items: center; gap: 6px; margin: 0 4px 5px; color: var(--muted); font-size: 0.62rem; }
+.typing-dots { display: inline-flex; gap: 3px; }
+.typing-dots i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; animation: typing-dot 1.2s infinite ease-in-out; }
+.typing-dots i:nth-child(2) { animation-delay: .15s; }
+.typing-dots i:nth-child(3) { animation-delay: .3s; }
+@keyframes typing-dot { 0%, 60%, 100% { opacity: .3; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-2px); } }
+@media (prefers-reduced-motion: reduce) { .typing-dots i { animation: none; } }

@@ -5,6 +5,7 @@ mod contacts;
 mod crypto;
 mod decoy;
 mod devices;
+mod extras;
 mod gate;
 mod history;
 mod images;
@@ -29,6 +30,7 @@ use devices::{
     AccountRoot, AccountRotation, DeviceDescriptor, DeviceRequest, DeviceResponse, PairingLink,
     RevokedDevice, SealedDeviceMessage,
 };
+pub use extras::{ClientExtras, ClientReaction, ClientReply, Conversation};
 use futures::StreamExt;
 use history::{ContactEntry, DeviceEntry, GroupChatEntry, History, SyncOperation};
 use libp2p::{
@@ -123,6 +125,26 @@ pub enum ClientCommand {
     SendText {
         peer: PeerId,
         text: String,
+        /// Id del messaggio a cui si risponde.
+        reply_to: Option<String>,
+    },
+    /// Modifica un proprio messaggio di testo (entro la stessa finestra
+    /// della cancellazione per tutti).
+    EditMessage {
+        target: Conversation,
+        event_id: String,
+        text: String,
+    },
+    /// Reagisce a un messaggio; `emoji` vuota toglie la reazione.
+    React {
+        target: Conversation,
+        event_id: String,
+        emoji: String,
+    },
+    /// Avvisa il contatto che si sta scrivendo (o che si è smesso).
+    SetTyping {
+        peer: PeerId,
+        active: bool,
     },
     SendNudge {
         peer: PeerId,
@@ -171,6 +193,8 @@ pub enum ClientCommand {
     SendGroupText {
         group_id: String,
         text: String,
+        /// Id del messaggio a cui si risponde.
+        reply_to: Option<String>,
     },
     SendGroupFile {
         group_id: String,
@@ -318,6 +342,7 @@ impl ClientCommand {
     pub fn peer(&self) -> Option<PeerId> {
         match self {
             Self::SendText { peer, .. }
+            | Self::SetTyping { peer, .. }
             | Self::SendNudge { peer }
             | Self::SendFile { peer, .. }
             | Self::RenameContact { peer, .. }
@@ -341,6 +366,8 @@ impl ClientCommand {
             | Self::CreateChatGroup { .. }
             | Self::ModerateGroup { .. }
             | Self::SendGroupText { .. }
+            | Self::EditMessage { .. }
+            | Self::React { .. }
             | Self::SendGroupFile { .. }
             | Self::ClearGroupConversation { .. }
             | Self::LoadOlderGroupMessages { .. }
@@ -481,6 +508,9 @@ pub struct ClientMessage {
     /// cifrata che il protocollo manda già per ogni messaggio.
     #[serde(default)]
     pub pending: bool,
+    /// Risposta, reazioni, modifica.
+    #[serde(flatten)]
+    pub extras: ClientExtras,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -542,6 +572,9 @@ pub struct ClientGroupMessage {
     pub attachment_mime: Option<String>,
     /// Id in cronologia: serve alla UI per chiedere i messaggi precedenti.
     pub event_id: Option<String>,
+    /// Risposta, reazioni, modifica.
+    #[serde(flatten)]
+    pub extras: ClientExtras,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -571,6 +604,24 @@ pub enum ClientEvent {
     MessageDeleted {
         peer_id: String,
         event_id: String,
+    },
+    /// Il testo di un messaggio è stato modificato dal suo autore.
+    /// `peer_id` è il contatto o `group:<id>`.
+    MessageEdited {
+        peer_id: String,
+        event_id: String,
+        body: String,
+        emoticons: Vec<ClientEmoticonSpan>,
+    },
+    /// Tutte le reazioni a un messaggio, dopo un cambiamento.
+    MessageReactions {
+        peer_id: String,
+        event_id: String,
+        reactions: Vec<ClientReaction>,
+    },
+    ContactTyping {
+        peer_id: String,
+        active: bool,
     },
     /// Un messaggio inviato non è stato consegnato (rifiutato o tentativi
     /// esauriti).
@@ -1639,6 +1690,8 @@ fn outbox_id(event: &ChatEvent) -> Option<[u8; 16]> {
         ChatEvent::GroupRelay(relay) => Some(relay.message.message.id),
         ChatEvent::GroupLeave(leave) => Some(leave.id),
         ChatEvent::DeleteMessage(request) => Some(request.id),
+        ChatEvent::EditMessage(request) => Some(request.op),
+        ChatEvent::Reaction(reaction) => Some(reaction.op),
         _ => None,
     }
     .filter(|id| *id != [0; 16])
@@ -2034,6 +2087,7 @@ impl Node {
                         attachment_id: Some(attachment_hex),
                         attachment_mime: Some(manifest.mime),
                         event_id: None,
+                        extras: ClientExtras::default(),
                     },
                 });
             }
@@ -2535,6 +2589,8 @@ impl Node {
                     emoticons,
                     id: message_id,
                     timestamp_ms: now_ms(),
+                    reply_to: None,
+                    edited_at_ms: 0,
                 };
                 for peer in peers.iter() {
                     record_text(history, peer, "out", &message);
@@ -2664,6 +2720,11 @@ impl Node {
                 | ClientCommand::AcceptAttachment { .. }
                 | ClientCommand::RejectAttachment { .. }),
             ) => return self.on_attachment_command(command),
+            Some(
+                command @ (ClientCommand::EditMessage { .. }
+                | ClientCommand::React { .. }
+                | ClientCommand::SetTyping { .. }),
+            ) => return self.on_extras_command(command),
             Some(ClientCommand::Shutdown) => return Ok(LoopFlow::Stop),
             Some(ClientCommand::RevokeDevice {
                 peer,
@@ -2827,9 +2888,6 @@ impl Node {
         event: SwarmEvent<BehaviourEvent>,
     ) -> Result<LoopFlow, Box<dyn Error>> {
         let Node {
-            presence_status,
-            account_proof,
-            own_avatar_id,
             ml_dsa_identity,
             contact_identity,
             history,
@@ -3203,21 +3261,10 @@ impl Node {
                         }
                         pending_handshakes.install(sessions, peer, session, false);
                         log::info!("handshake ibrido completato (responder): {peer}");
-                        send_event(
-                            swarm,
-                            sessions,
-                            contact_devices,
-                            peer,
-                            local_peer_id,
-                            sent_numbers,
-                            ChatEvent::Presence(presence_update(
-                                display_name,
-                                presence_status,
-                                true,
-                                account_proof,
-                                own_avatar_id,
-                            )),
-                        );
+                        // La presence cifrata del responder parte in risposta
+                        // a quella dell'iniziatore: mandata qui può arrivare
+                        // prima della risposta di handshake ed essere
+                        // rifiutata per sessione mancante.
                         let contact = contact_devices.canonical(peer);
                         let _ = events.send(ClientEvent::ContactUpdated {
                             contact: ClientContact {
@@ -4205,6 +4252,27 @@ impl Node {
                                 {
                                     offline::remember_key(history, peer, presence)?;
                                 }
+                                if presence.online && !should_initiate(local_peer_id, peer) {
+                                    // Il responder ricambia dentro il canale
+                                    // cifrato: è lì che viaggia la sua chiave
+                                    // di casella. L'iniziatore non risponde,
+                                    // quindi non c'è ping-pong.
+                                    send_event(
+                                        swarm,
+                                        sessions,
+                                        contact_devices,
+                                        peer,
+                                        local_peer_id,
+                                        sent_numbers,
+                                        ChatEvent::Presence(presence_update(
+                                            display_name,
+                                            presence_status,
+                                            true,
+                                            account_proof,
+                                            own_avatar_id,
+                                        )),
+                                    );
+                                }
                             }
                             // Un reinvio dopo un timeout può far arrivare due volte
                             // lo stesso messaggio: confermalo senza mostrarlo di nuovo.
@@ -4289,6 +4357,17 @@ impl Node {
                                         contact,
                                         leave,
                                     )?,
+                                    event
+                                    @ (ChatEvent::EditMessage(_) | ChatEvent::Reaction(_)) => {
+                                        extras::relay_group_extra(
+                                            &mut courier,
+                                            history,
+                                            known_contacts,
+                                            known_devices,
+                                            contact,
+                                            event,
+                                        )
+                                    }
                                     _ => {}
                                 }
                             }
@@ -5214,6 +5293,8 @@ impl Node {
                                 emoticons,
                                 id,
                                 timestamp_ms: now_ms(),
+                                reply_to: None,
+                                edited_at_ms: 0,
                             };
                             let delivered = match parsed {
                                 Some(target_peer)
@@ -5289,6 +5370,7 @@ impl Node {
                                             event_id: Some(hex_group_id(&id)),
                                             relayed: false,
                                             pending: false,
+                                            extras: ClientExtras::default(),
                                         },
                                     });
                                     true
@@ -6234,7 +6316,11 @@ impl Node {
         let local_peer_id = *local_peer_id;
         let account_key = *account_key;
         match command {
-            ClientCommand::SendText { peer, text } => {
+            ClientCommand::SendText {
+                peer,
+                text,
+                reply_to,
+            } => {
                 if let Err(message) = check_outgoing_text(&text) {
                     let _ = events.send(ClientEvent::Error { message });
                     return Ok(LoopFlow::Continue);
@@ -6248,6 +6334,8 @@ impl Node {
                     emoticons,
                     id: message_id,
                     timestamp_ms: now_ms(),
+                    reply_to: extras::reply_ref(history, &peer.to_string(), reply_to.as_deref()),
+                    edited_at_ms: 0,
                 };
                 let client_emoticons = client_emoticon_spans(&message);
                 // Contatto non connesso ma un mio dispositivo collegato è online:
@@ -6326,6 +6414,7 @@ impl Node {
                         event_id: Some(hex_group_id(&message_id)),
                         relayed,
                         pending: !relayed,
+                        extras: extras::text_extras(&message),
                     },
                 });
             }
@@ -6386,6 +6475,7 @@ impl Node {
                         event_id: None,
                         relayed: false,
                         pending: false,
+                        extras: ClientExtras::default(),
                     },
                 });
             }
@@ -6997,7 +7087,11 @@ impl Node {
                     None => fail("messaggio non trovato"),
                 }
             }
-            ClientCommand::SendGroupText { group_id, text } => {
+            ClientCommand::SendGroupText {
+                group_id,
+                text,
+                reply_to,
+            } => {
                 if let Err(message) = check_outgoing_text(&text) {
                     let _ = events.send(ClientEvent::Error { message });
                     return Ok(LoopFlow::Continue);
@@ -7044,6 +7138,12 @@ impl Node {
                     emoticons: emoticons.clone(),
                     id: group_message_id,
                     timestamp_ms: now_ms(),
+                    reply_to: extras::reply_ref(
+                        history,
+                        &group_history_key(&group_id),
+                        reply_to.as_deref(),
+                    ),
+                    edited_at_ms: 0,
                 };
                 let group_event = ChatEvent::GroupText(GroupTextMessage {
                     group_id: parsed_id,
@@ -7110,6 +7210,7 @@ impl Node {
                         attachment_id: None,
                         attachment_mime: None,
                         event_id: Some(event_id),
+                        extras: extras::text_extras(&message),
                     },
                 });
             }
@@ -7975,6 +8076,7 @@ fn offer_file(
             event_id: None,
             relayed: false,
             pending: false,
+            extras: ClientExtras::default(),
         },
     });
     pending_offers.insert(request_id, offer);
@@ -8213,6 +8315,7 @@ fn group_conversation_messages(
     group_id: &str,
     before: Option<&str>,
 ) -> Result<Vec<ClientGroupMessage>, Box<dyn Error>> {
+    let reactions = history.reactions(&group_history_key(group_id))?;
     Ok(history
         .conversation_before(&group_history_key(group_id), before, HISTORY_PAGE)?
         .into_iter()
@@ -8255,6 +8358,7 @@ fn group_conversation_messages(
                 emoticons: text.as_ref().map(client_emoticon_spans).unwrap_or_default(),
                 attachment_id: attachment.as_ref().map(|item| item.0.clone()),
                 attachment_mime: attachment.map(|item| item.1),
+                extras: extras::loaded_extras(text.as_ref(), reactions.get(&entry.event_id)),
                 event_id: Some(entry.event_id),
             })
         })
@@ -8276,6 +8380,7 @@ fn conversation_page(
     peer: &str,
     before: Option<&str>,
 ) -> Result<Vec<ClientMessage>, Box<dyn Error>> {
+    let reactions = history.reactions(peer)?;
     Ok(history
         .conversation_before(peer, before, HISTORY_PAGE)?
         .into_iter()
@@ -8301,6 +8406,7 @@ fn conversation_page(
                 emoticons: text.as_ref().map(client_emoticon_spans).unwrap_or_default(),
                 attachment_id: attachment.as_ref().map(|item| item.0.clone()),
                 attachment_mime: attachment.map(|item| item.1),
+                extras: extras::loaded_extras(text.as_ref(), reactions.get(&entry.event_id)),
                 event_id: Some(entry.event_id),
                 relayed: false,
                 pending: false,
@@ -8939,6 +9045,7 @@ fn client_event_from_chat(
                 event_id: (message.id != [0u8; 16]).then(|| hex_group_id(&message.id)),
                 relayed: false,
                 pending: false,
+                extras: extras::text_extras(message),
             },
         }),
         ChatEvent::Nudge(nudge) => Some(ClientEvent::Message {
@@ -8954,6 +9061,7 @@ fn client_event_from_chat(
                 event_id: None,
                 relayed: false,
                 pending: false,
+                extras: ClientExtras::default(),
             },
         }),
         ChatEvent::AttachmentOffer(manifest) => Some(ClientEvent::Message {
@@ -8969,12 +9077,17 @@ fn client_event_from_chat(
                 event_id: None,
                 relayed: false,
                 pending: false,
+                extras: ClientExtras::default(),
             },
         }),
         ChatEvent::EmoticonOffer(_) => None,
         ChatEvent::AvatarRequest(_) | ChatEvent::Avatar(_) => None,
         ChatEvent::AttachmentChunk(_) => None,
-        ChatEvent::DeleteMessage(_) | ChatEvent::AttachmentCancelled(_) => None,
+        ChatEvent::DeleteMessage(_)
+        | ChatEvent::AttachmentCancelled(_)
+        | ChatEvent::EditMessage(_)
+        | ChatEvent::Reaction(_)
+        | ChatEvent::Typing(_) => None,
         ChatEvent::GroupDefinition(_)
         | ChatEvent::GroupText(_)
         | ChatEvent::GroupRelay(_)
@@ -9991,6 +10104,7 @@ fn receive_group_text(
             attachment_id: None,
             attachment_mime: None,
             event_id: Some(event_id),
+            extras: extras::text_extras(&group_message.message),
         },
     });
     // Una menzione passa anche se il gruppo è silenziato.
@@ -10034,6 +10148,12 @@ fn receive_event(peer: PeerId, event: &ChatEvent, context: &mut Incoming<'_>) ->
                         offer_id: None,
                     });
             }
+            ProtocolResponse::Ack
+        }
+        ChatEvent::EditMessage(request) => extras::receive_edit(peer, request, context),
+        ChatEvent::Reaction(reaction) => extras::receive_reaction(peer, reaction, context),
+        ChatEvent::Typing(typing) => {
+            extras::receive_typing(peer, typing, context);
             ProtocolResponse::Ack
         }
         ChatEvent::DeleteMessage(request) => {
@@ -10205,6 +10325,7 @@ fn receive_event(peer: PeerId, event: &ChatEvent, context: &mut Incoming<'_>) ->
                             attachment_id: Some(hex_asset_id(&offer.manifest.attachment_id)),
                             attachment_mime: Some(offer.manifest.mime.clone()),
                             event_id: None,
+                            extras: ClientExtras::default(),
                         },
                     });
                     match completed {
@@ -10944,6 +11065,8 @@ fn decode_text_history(body: &str) -> TextMessage {
             emoticons: Vec::new(),
             id: [0; 16],
             timestamp_ms: 0,
+            reply_to: None,
+            edited_at_ms: 0,
         })
 }
 
@@ -11440,6 +11563,7 @@ fn record_group_notices(
                 attachment_id: None,
                 attachment_mime: None,
                 event_id: Some(event_id),
+                extras: ClientExtras::default(),
             },
         });
     }
@@ -12849,6 +12973,8 @@ mod tests {
             }],
             id: [0; 16],
             timestamp_ms: 0,
+            reply_to: None,
+            edited_at_ms: 0,
         });
 
         let ClientEvent::Message { message } =
@@ -12971,6 +13097,8 @@ mod tests {
                 emoticons: vec![],
                 id: [0; 16],
                 timestamp_ms: 0,
+                reply_to: None,
+                edited_at_ms: 0,
             }),
         };
         assert_eq!(validate_envelope(bob, alice, &envelope), Ok(()));
@@ -13576,6 +13704,8 @@ mod tests {
                 emoticons: vec![],
                 id: [0; 16],
                 timestamp_ms: 0,
+                reply_to: None,
+                edited_at_ms: 0,
             }),
         };
 
@@ -13631,6 +13761,8 @@ mod tests {
             }],
             id: [0; 16],
             timestamp_ms: 0,
+            reply_to: None,
+            edited_at_ms: 0,
         };
 
         assert_eq!(
@@ -13649,6 +13781,7 @@ mod tests {
         let command = ClientCommand::SendText {
             peer,
             text: "ciao".into(),
+            reply_to: None,
         };
 
         assert_eq!(command.peer(), Some(peer));
@@ -13895,11 +14028,13 @@ mod tests {
                 user.send(ClientCommand::SendText {
                     peer: bot.peer,
                     text: "meteo".into(),
+                    reply_to: None,
                 });
                 bot.until_text("meteo").await;
                 bot.send(ClientCommand::SendText {
                     peer: user.peer,
                     text: "sole".into(),
+                    reply_to: None,
                 });
                 user.until_text("sole").await;
                 bot.shutdown().await;
@@ -14002,6 +14137,7 @@ mod tests {
                 bob.send(ClientCommand::SendText {
                     peer: alice.peer,
                     text: "ciao dal codice".into(),
+                    reply_to: None,
                 });
                 alice.until_text("ciao dal codice").await;
 
@@ -14093,6 +14229,7 @@ mod tests {
                 bob.send(ClientCommand::SendGroupText {
                     group_id: group_id.clone(),
                     text: "ciao a tutti".into(),
+                    reply_to: None,
                 });
                 until_group_text(&mut alice, "ciao a tutti").await;
                 let relayed = until_group_text(&mut carla, "ciao a tutti").await;
@@ -14115,11 +14252,47 @@ mod tests {
                 bob.send(ClientCommand::SendGroupText {
                     group_id: group_id.clone(),
                     text: "questo resta".into(),
+                    reply_to: None,
                 });
                 let kept = until_group_text(&mut carla, "questo resta").await;
                 carla.send(ClientCommand::DeleteGroupMessageForEveryone {
                     group_id: group_id.clone(),
                     event_id: kept.event_id.clone().unwrap(),
+                });
+                until_error(&mut carla).await;
+
+                // Reazione e modifica di Bob arrivano a Carla tramite Alice.
+                let kept_id = kept.event_id.clone().unwrap();
+                bob.send(ClientCommand::React {
+                    target: Conversation::Group(group_id.clone()),
+                    event_id: kept_id.clone(),
+                    emoji: "🎉".into(),
+                });
+                let bob_id = bob.peer.to_string();
+                carla
+                    .until(|event| {
+                        matches!(event, ClientEvent::MessageReactions { event_id, reactions, .. }
+                            if *event_id == kept_id
+                                && reactions.iter().any(|r| r.sender == bob_id && r.emoji == "🎉"))
+                    })
+                    .await;
+                bob.send(ClientCommand::EditMessage {
+                    target: Conversation::Group(group_id.clone()),
+                    event_id: kept_id.clone(),
+                    text: "questo resta, corretto".into(),
+                });
+                for node in [&mut alice, &mut carla] {
+                    node.until(|event| {
+                        matches!(event, ClientEvent::MessageEdited { event_id, body, .. }
+                            if *event_id == kept_id && body == "questo resta, corretto")
+                    })
+                    .await;
+                }
+                // Carla non può modificare il messaggio di Bob.
+                carla.send(ClientCommand::EditMessage {
+                    target: Conversation::Group(group_id.clone()),
+                    event_id: kept_id.clone(),
+                    text: "manomesso".into(),
                 });
                 until_error(&mut carla).await;
 
@@ -14139,6 +14312,7 @@ mod tests {
                 bob.send(ClientCommand::SendGroupText {
                     group_id: group_id.clone(),
                     text: "mentre eri via".into(),
+                    reply_to: None,
                 });
                 until_group_text(&mut alice, "mentre eri via").await;
                 // Anche un file di gruppo aspetta chi è offline.
@@ -14248,6 +14422,7 @@ mod tests {
                 bob.send(ClientCommand::SendGroupText {
                     group_id: group.id.clone(),
                     text: "ciao laptop".into(),
+                    reply_to: None,
                 });
                 let relayed = until_group_text(&mut carla, "ciao laptop").await;
                 assert_eq!(relayed.sender_peer_id, bob_id);
@@ -14287,6 +14462,7 @@ mod tests {
                 bob.send(ClientCommand::SendText {
                     peer: alice.peer,
                     text: "prima".into(),
+                    reply_to: None,
                 });
                 alice.until_text("prima").await;
 
@@ -14317,6 +14493,7 @@ mod tests {
                 alice.send(ClientCommand::SendText {
                     peer: bob.peer,
                     text: "dopo il riavvio".into(),
+                    reply_to: None,
                 });
                 bob.until_text("dopo il riavvio").await;
 
@@ -14354,11 +14531,13 @@ mod tests {
                     alice.send(ClientCommand::SendText {
                         peer: bob.peer,
                         text: format!("da Alice {round}"),
+                        reply_to: None,
                     });
                     bob.until_text(&format!("da Alice {round}")).await;
                     bob.send(ClientCommand::SendText {
                         peer: alice.peer,
                         text: format!("da Bob {round}"),
+                        reply_to: None,
                     });
                     alice.until_text(&format!("da Bob {round}")).await;
                     tokio::time::sleep(Duration::from_millis(900)).await;
@@ -14416,6 +14595,7 @@ mod tests {
                 bob.send(ClientCommand::SendText {
                     peer: alice.peer,
                     text: "x".repeat(20 * 1024),
+                    reply_to: None,
                 });
                 let ClientEvent::Error { message } = bob
                     .until(|event| matches!(event, ClientEvent::Error { .. }))
@@ -14428,6 +14608,7 @@ mod tests {
                 bob.send(ClientCommand::SendText {
                     peer: alice.peer,
                     text: "ancora vivo".into(),
+                    reply_to: None,
                 });
                 alice.until_text("ancora vivo").await;
                 alice.shutdown().await;
@@ -14501,6 +14682,7 @@ mod tests {
                 dave.send(ClientCommand::SendText {
                     peer: carol.peer,
                     text: "solo per carol".into(),
+                    reply_to: None,
                 });
                 carol.until_text("solo per carol").await;
 
@@ -14850,10 +15032,12 @@ mod tests {
                 pc.send(ClientCommand::SendText {
                     peer: bob.peer,
                     text: "sono ancora io".into(),
+                    reply_to: None,
                 });
                 laptop.send(ClientCommand::SendText {
                     peer: bob.peer,
                     text: "dal laptop".into(),
+                    reply_to: None,
                 });
                 let message = bob
                     .until(|event| {
@@ -14928,6 +15112,7 @@ mod tests {
                 bob.send(ClientCommand::SendText {
                     peer: alice.peer,
                     text: "dopo la sessione persa".into(),
+                    reply_to: None,
                 });
                 alice.until_text("dopo la sessione persa").await;
                 alice.shutdown().await;
@@ -14967,11 +15152,122 @@ mod tests {
                 alice.send(ClientCommand::SendText {
                     peer: bob.peer,
                     text: "passo dal relay".into(),
+                    reply_to: None,
                 });
                 bob.until_text("passo dal relay").await;
                 alice.shutdown().await;
                 bob.shutdown().await;
                 relay.shutdown().await;
+            })
+            .await;
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// Risposta con citazione, modifica, reazione e "sta scrivendo" in una
+    /// chat a due; la cronologia riletta li conserva.
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(windows, ignore = "il teardown libp2p può bloccare l'harness Windows")]
+    async fn reply_edit_reaction_and_typing_reach_the_contact() {
+        let root = test_root("extras");
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let mut alice =
+                    TestNode::start(loopback_config("Alice", &root.join("alice"), None)).await;
+                let mut bob = TestNode::start(loopback_config("Bob", &root.join("bob"), None)).await;
+                connect_pair(&mut alice, &mut bob).await;
+
+                alice.send(ClientCommand::SendText {
+                    peer: bob.peer,
+                    text: "pizza stasera?".into(),
+                    reply_to: None,
+                });
+                let first = bob.until_text("pizza stasera?").await;
+                let first_id = first.event_id.clone().unwrap();
+                assert!(first.extras.reply.is_none() && !first.extras.edited);
+
+                // Bob risponde citando il messaggio di Alice.
+                bob.send(ClientCommand::SendText {
+                    peer: alice.peer,
+                    text: "sì".into(),
+                    reply_to: Some(first_id.clone()),
+                });
+                let answer = alice.until_text("sì").await;
+                let reply = answer.extras.reply.expect("la risposta porta la citazione");
+                assert_eq!(reply.event_id, first_id);
+                assert_eq!(reply.excerpt, "pizza stasera?");
+
+                // Alice corregge il suo messaggio: Bob vede il testo nuovo.
+                alice.send(ClientCommand::EditMessage {
+                    target: Conversation::Peer(bob.peer),
+                    event_id: first_id.clone(),
+                    text: "pizza domani?".into(),
+                });
+                bob.until(|event| {
+                    matches!(event, ClientEvent::MessageEdited { event_id, body, .. }
+                        if *event_id == first_id && body == "pizza domani?")
+                })
+                .await;
+                // Bob non può modificare un messaggio di Alice.
+                bob.send(ClientCommand::EditMessage {
+                    target: Conversation::Peer(alice.peer),
+                    event_id: first_id.clone(),
+                    text: "manomesso".into(),
+                });
+                until_error(&mut bob).await;
+
+                // Bob reagisce, poi cambia reazione: ne resta una sola.
+                for emoji in ["👍", "❤️"] {
+                    bob.send(ClientCommand::React {
+                        target: Conversation::Peer(alice.peer),
+                        event_id: first_id.clone(),
+                        emoji: emoji.into(),
+                    });
+                    let ClientEvent::MessageReactions { reactions, .. } = alice
+                        .until(|event| {
+                            matches!(event, ClientEvent::MessageReactions { event_id, reactions, .. }
+                                if *event_id == first_id && reactions.iter().any(|r| r.emoji == emoji))
+                        })
+                        .await
+                    else {
+                        unreachable!()
+                    };
+                    assert_eq!(reactions.len(), 1);
+                    assert_eq!(reactions[0].sender, bob.peer.to_string());
+                }
+
+                bob.send(ClientCommand::SetTyping {
+                    peer: alice.peer,
+                    active: true,
+                });
+                alice
+                    .until(|event| {
+                        matches!(event, ClientEvent::ContactTyping { peer_id, active: true }
+                            if *peer_id == bob.peer.to_string())
+                    })
+                    .await;
+
+                // Al riavvio Bob rilegge testo modificato, citazione e reazione.
+                let alice_peer = alice.peer;
+                bob.shutdown().await;
+                alice.shutdown().await;
+                let history = History::open(
+                    &root.join("bob").join("history.db"),
+                    history_key_for(&root.join("bob")),
+                )
+                .unwrap();
+                let messages = conversation_messages(&history, &alice_peer.to_string()).unwrap();
+                let edited = messages
+                    .iter()
+                    .find(|message| message.event_id.as_deref() == Some(first_id.as_str()))
+                    .unwrap();
+                assert_eq!(edited.body, "pizza domani?");
+                assert!(edited.extras.edited);
+                assert_eq!(edited.extras.reactions.len(), 1);
+                assert_eq!(edited.extras.reactions[0].sender, extras::SELF);
+                assert_eq!(edited.extras.reactions[0].emoji, "❤️");
+                let answer = messages.iter().find(|message| message.body == "sì").unwrap();
+                assert_eq!(answer.extras.reply.as_ref().unwrap().event_id, first_id);
             })
             .await;
         fs::remove_dir_all(root).ok();
@@ -15008,14 +15304,25 @@ mod tests {
                 alice.send(ClientCommand::SendText {
                     peer: bob.peer,
                     text: "ci sei?".into(),
+                    reply_to: None,
                 });
                 bob.until_text("ci sei?").await;
+                // Uno scambio completo: quando la risposta arriva, anche la
+                // presence cifrata di Bob (partita prima) è arrivata.
+                bob.send(ClientCommand::SendText {
+                    peer: alice.peer,
+                    text: "eccomi".into(),
+                    reply_to: None,
+                });
+                alice.until_text("eccomi").await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 let bob_peer = bob.peer;
                 bob.shutdown().await;
 
                 alice.send(ClientCommand::SendText {
                     peer: bob_peer,
                     text: "letto dopo".into(),
+                    reply_to: None,
                 });
                 // Tempo per accorgersi che Bob è offline e depositare.
                 tokio::time::sleep(Duration::from_secs(8)).await;
@@ -15049,6 +15356,7 @@ mod tests {
                 alice.send(ClientCommand::SendText {
                     peer: bob.peer,
                     text: "arrivato?".into(),
+                    reply_to: None,
                 });
                 let ClientEvent::Message { message: sent } = alice
                     .until(|event| matches!(event, ClientEvent::Message { message } if message.direction == "out"))
@@ -15094,6 +15402,7 @@ mod tests {
                     bob.send(ClientCommand::SendText {
                         peer: alice.peer,
                         text: format!("messaggio {index}"),
+                        reply_to: None,
                     });
                 }
                 for index in 0..3 {
@@ -15138,6 +15447,7 @@ mod tests {
                 alice.send(ClientCommand::SendText {
                     peer: bob.peer,
                     text: "mentre prepari il file".into(),
+                    reply_to: None,
                 });
                 // Il testo deve arrivare a Bob prima che il suo file sia pronto.
                 let first = receive_until_within(&mut bob.events, Duration::from_secs(120), |event| {
@@ -15185,7 +15495,7 @@ mod tests {
                 connect_pair(&mut alice, &mut bob).await;
 
                 bob.send(ClientCommand::WithholdAcks { enabled: true });
-                alice.send(ClientCommand::SendText { peer: bob.peer, text: "conferma persa".into() });
+                alice.send(ClientCommand::SendText { peer: bob.peer, text: "conferma persa".into(), reply_to: None });
                 bob.until_text("conferma persa").await;
                 bob.send(ClientCommand::WithholdAcks { enabled: false });
                 // Il reinvio arriva ben prima dei 5 minuti ed è riconosciuto
@@ -15199,7 +15509,7 @@ mod tests {
                     matches!(&event, ClientEvent::ContactStatus { .. }),
                     "messaggio mostrato due volte: {event:?}"
                 );
-                alice.send(ClientCommand::SendText { peer: bob.peer, text: "dopo".into() });
+                alice.send(ClientCommand::SendText { peer: bob.peer, text: "dopo".into(), reply_to: None });
                 bob.until_text("dopo").await;
                 alice.shutdown().await;
                 bob.shutdown().await;
@@ -15330,7 +15640,7 @@ mod tests {
                 sender.send(ClientCommand::CreateEmoticon { path: emoticon.clone(), trigger: ":gatto:".into() });
                 sender.until(|event| matches!(event, ClientEvent::EmoticonCatalog { .. })).await;
                 forget_session(sender, receiver.peer).await;
-                sender.send(ClientCommand::SendText { peer: receiver.peer, text: "ciao :gatto:".into() });
+                sender.send(ClientCommand::SendText { peer: receiver.peer, text: "ciao :gatto:".into(), reply_to: None });
                 // Offerta e testo viaggiano su richieste separate: l'ordine di
                 // arrivo non è garantito.
                 let mut offered = false;
@@ -15587,6 +15897,8 @@ mod tests {
                 emoticons: Vec::new(),
                 id: [id; 16],
                 timestamp_ms: 0,
+                reply_to: None,
+                edited_at_ms: 0,
             })
         };
         let mut outbox = Outbox::new();
@@ -15951,6 +16263,8 @@ mod tests {
             emoticons: vec![],
             id: [0; 16],
             timestamp_ms: 0,
+            reply_to: None,
+            edited_at_ms: 0,
         });
 
         assert!(event_authorizes_handshake(&presence));

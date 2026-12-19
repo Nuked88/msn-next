@@ -70,6 +70,7 @@
     QrCode,
     Radio,
     RefreshCw,
+    Reply,
     Send,
     Settings,
     Share2,
@@ -124,7 +125,12 @@
     eventId?: string
     relayed?: boolean
     pending?: boolean
-  }
+  } & ClientExtras
+
+  // Risposta, reazioni e modifica: uguali per chat a due e gruppi.
+  type MessageReply = { eventId: string; excerpt: string }
+  type MessageReaction = { sender: string; emoji: string }
+  type ClientExtras = { reply?: MessageReply | null; reactions?: MessageReaction[]; edited?: boolean }
 
   type ClientEmoticonSpan = { start: number; end: number; assetId: string }
   type ClientEmoticon = {
@@ -157,6 +163,9 @@
     // Quando è arrivato mentre l'app era aperta: solo questi messaggi
     // entrano con l'animazione, non tutta la cronologia a ogni cambio chat.
     arrivedAt?: number
+    reply?: MessageReply
+    reactions?: MessageReaction[]
+    edited?: boolean
   }
 
   type GroupChat = {
@@ -193,13 +202,16 @@
     attachmentId?: string
     attachmentMime?: string
     eventId?: string
-  }
+  } & ClientExtras
 
   type ClientEvent =
     | { type: 'started'; peerId: string; displayName: string; fingerprint: string }
     | { type: 'contactUpdated'; contact: Omit<Contact, 'unread'> }
     | { type: 'contactRequest'; peerId: string; name: string; fingerprint: string; viaInvite: boolean }
     | { type: 'messageDeleted'; peerId: string; eventId: string }
+    | { type: 'messageEdited'; peerId: string; eventId: string; body: string; emoticons: ClientEmoticonSpan[] }
+    | { type: 'messageReactions'; peerId: string; eventId: string; reactions: MessageReaction[] }
+    | { type: 'contactTyping'; peerId: string; active: boolean }
     | { type: 'contactStatus'; peerId: string; status: string }
     | { type: 'contactKind'; peerId: string; bot: boolean }
     | { type: 'conversationLoaded'; peerId: string; messages: ClientMessage[] }
@@ -1541,6 +1553,18 @@
       markMessageDeleted(event.eventId)
       return
     }
+    if (event.type === 'messageEdited') {
+      patchMessage(event.eventId, (message) => ({ ...message, body: event.body, emoticons: event.emoticons || [], edited: true }))
+      return
+    }
+    if (event.type === 'messageReactions') {
+      patchMessage(event.eventId, (message) => ({ ...message, reactions: event.reactions }))
+      return
+    }
+    if (event.type === 'contactTyping') {
+      setContactTyping(event.peerId, event.active)
+      return
+    }
     if (event.type === 'unreadCounts') {
       applyUnreadCounts(event.counts)
       return
@@ -1936,6 +1960,9 @@
       attachmentId: message.attachmentId,
       attachmentMime: message.attachmentMime,
       mine: message.direction === 'out',
+      reply: message.reply || undefined,
+      reactions: message.reactions || [],
+      edited: !!message.edited,
       time: new Intl.DateTimeFormat('it', {
         hour: '2-digit',
         minute: '2-digit',
@@ -1955,6 +1982,9 @@
       attachmentId: message.attachmentId,
       attachmentMime: message.attachmentMime,
       timestampMs: message.timestampMs,
+      reply: message.reply || undefined,
+      reactions: message.reactions || [],
+      edited: !!message.edited,
       time: new Intl.DateTimeFormat('it', {
         hour: '2-digit',
         minute: '2-digit',
@@ -1974,6 +2004,7 @@
   function addMessage(message: ClientMessage) {
     const conversation = conversations[message.peerId] || []
     const next = { ...toChatMessage(message), arrivedAt: Date.now() }
+    if (message.direction === 'in') setContactTyping(message.peerId, false)
     if (message.pending && message.eventId) setPending([message.eventId], true)
     if (message.direction === 'in' && message.kind === 'file') markAttachment(message.attachmentId, 'receiving')
     if (message.direction === 'out' && message.kind === 'file' && previewSentImages && message.attachmentId) {
@@ -2412,9 +2443,152 @@
       if (messageText) drafts.set(draftKey, messageText)
       else drafts.delete(draftKey)
     }
+    stopTyping()
     draftKey = key
+    replyTarget = null
+    editTarget = null
     const saved = drafts.get(key) ?? ''
     setDraft(saved, saved.length)
+  }
+
+  // Risposta a un messaggio, o modifica di un proprio messaggio: una sola
+  // delle due alla volta, e solo nella conversazione aperta.
+  let replyTarget: ChatMessage | null = null
+  let editTarget: ChatMessage | null = null
+  let draftBeforeEdit = ''
+  const quickReactions = ['👍', '❤️', '😂', '😮', '😢', '🙏']
+
+  function canReply(message: ChatMessage) {
+    return !!message.eventId && !message.deleted && canSend
+      && (message.kind === 'incoming' || message.kind === 'outgoing' || message.kind === 'file')
+  }
+
+  function canEdit(message: ChatMessage) {
+    return message.mine && message.kind === 'outgoing' && !!message.eventId && !message.deleted && canSend
+      && (message.timestampMs === undefined || Date.now() - message.timestampMs < deleteEveryoneWindowMs)
+  }
+
+  function canReact(message: ChatMessage) {
+    return !!message.eventId && !message.deleted && message.kind !== 'nudge' && message.kind !== 'notice'
+  }
+
+  function startReply(message: ChatMessage) {
+    closeMessageMenu()
+    if (editTarget) cancelCompose()
+    replyTarget = message
+    messageEditor?.focus()
+  }
+
+  function startEdit(message: ChatMessage) {
+    closeMessageMenu()
+    replyTarget = null
+    if (!editTarget) draftBeforeEdit = messageText
+    editTarget = message
+    setDraft(message.body, message.body.length)
+    messageEditor?.focus()
+  }
+
+  function cancelCompose() {
+    if (editTarget) setDraft(draftBeforeEdit, draftBeforeEdit.length)
+    replyTarget = null
+    editTarget = null
+    draftBeforeEdit = ''
+  }
+
+  /** Chi ha scritto il messaggio citato e cosa diceva: dal messaggio vero se
+   *  è ancora in questa chat, altrimenti dall'estratto arrivato con la risposta. */
+  function quoted(reply: MessageReply, list: ChatMessage[]) {
+    const original = list.find((item) => item.eventId === reply.eventId)
+    if (!original) return { author: '', text: reply.excerpt }
+    return {
+      author: original.mine ? $t('msg.you') : senderName(original),
+      text: original.deleted ? $t('msg.deletedMessage') : original.body.slice(0, 140),
+    }
+  }
+
+  function jumpToMessage(eventId: string) {
+    const target = document.querySelector(`[data-event-id="${CSS.escape(eventId)}"]`)
+    if (!target) return
+    target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    target.classList.add('jump-highlight')
+    setTimeout(() => target.classList.remove('jump-highlight'), 1400)
+  }
+
+  /** Le reazioni di un messaggio raggruppate per emoji, nell'ordine di arrivo. */
+  function reactionGroups(reactions: MessageReaction[] = []) {
+    const groups: { emoji: string; count: number; mine: boolean; names: string }[] = []
+    for (const reaction of reactions) {
+      const mine = reaction.sender === 'self'
+      const name = mine ? $t('msg.you') : knownName(reaction.sender) || activeContact?.name || $t('helper.participant')
+      const group = groups.find((item) => item.emoji === reaction.emoji)
+      if (group) {
+        group.count += 1
+        group.mine ||= mine
+        group.names += `, ${name}`
+      } else groups.push({ emoji: reaction.emoji, count: 1, mine, names: name })
+    }
+    return groups
+  }
+
+  async function react(message: ChatMessage, emoji: string) {
+    closeMessageMenu()
+    if (!message.eventId || !draftKey) return
+    // Toccare la propria reazione la toglie.
+    const current = message.reactions?.find((reaction) => reaction.sender === 'self')?.emoji
+    try { await invoke('node_react', { conversation: draftKey, eventId: message.eventId, emoji: current === emoji ? '' : emoji }) }
+    catch (error) { showToast(String(error)) }
+  }
+
+  function patchMessage(eventId: string, change: (message: ChatMessage) => ChatMessage) {
+    const next: Record<string, ChatMessage[]> = {}
+    for (const [key, list] of Object.entries(conversations)) {
+      next[key] = list.some((message) => message.eventId === eventId)
+        ? list.map((message) => message.eventId === eventId ? change(message) : message)
+        : list
+    }
+    conversations = next
+  }
+
+  // "Sta scrivendo": chi scrive lo ripete ogni pochi secondi; qui l'avviso
+  // sparisce da solo se non viene rinnovato.
+  const TYPING_SHOWN_MS = 6000
+  const TYPING_REPEAT_MS = 4000
+  const typingKey = 'msnnext-typing-v1'
+  let typingEnabled = typeof localStorage === 'undefined' || localStorage.getItem(typingKey) !== '0'
+  $: if (typeof localStorage !== 'undefined') localStorage.setItem(typingKey, typingEnabled ? '1' : '0')
+  let typingPeers: Record<string, number> = {}
+  const typingTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  let typingSentAt = 0
+  let typingSentTo = ''
+
+  function setContactTyping(peer: string, active: boolean) {
+    clearTimeout(typingTimers.get(peer))
+    typingTimers.delete(peer)
+    if (active) {
+      typingPeers = { ...typingPeers, [peer]: Date.now() + TYPING_SHOWN_MS }
+      typingTimers.set(peer, setTimeout(() => setContactTyping(peer, false), TYPING_SHOWN_MS))
+    } else if (typingPeers[peer]) {
+      const { [peer]: _gone, ...rest } = typingPeers
+      typingPeers = rest
+    }
+  }
+
+  function noteTyping() {
+    if (!typingEnabled || !isTauri() || !ready || selectedGroupId || !selectedPeerId || editTarget) return
+    if (!messageText.trim()) { stopTyping(); return }
+    const now = Date.now()
+    if (typingSentTo === selectedPeerId && now - typingSentAt < TYPING_REPEAT_MS) return
+    typingSentAt = now
+    typingSentTo = selectedPeerId
+    void invoke('node_set_typing', { peerId: selectedPeerId, active: true }).catch(() => {})
+  }
+
+  function stopTyping() {
+    if (!typingSentTo) return
+    const peer = typingSentTo
+    typingSentTo = ''
+    typingSentAt = 0
+    if (isTauri()) void invoke('node_set_typing', { peerId: peer, active: false }).catch(() => {})
   }
 
   function setDraft(text: string, caret: number) {
@@ -2541,6 +2715,7 @@
     messageText = messageEditor.value.slice(0, MAX_DRAFT)
     resizeEditor()
     updateMentionQuery()
+    noteTyping()
     const inputType = event instanceof InputEvent ? event.inputType : ''
     if (inputType === 'insertText' && !composing && !(event as InputEvent).isComposing) convertTypedShortcut()
   }
@@ -2691,9 +2866,19 @@
       return
     }
     try {
-      if (selectedGroupId) await invoke('node_send_group_text', { groupId: selectedGroupId, text })
-      else await invoke('node_send_text', { peerId: selectedPeerId, text })
+      if (editTarget) {
+        const edited = editTarget
+        if (edited.body !== text) await invoke('node_edit_message', { conversation: draftKey, eventId: edited.eventId, text })
+        cancelCompose()
+        emojiOpen = false
+        return
+      }
+      const replyTo = replyTarget?.eventId ?? null
+      if (selectedGroupId) await invoke('node_send_group_text', { groupId: selectedGroupId, text, replyTo })
+      else await invoke('node_send_text', { peerId: selectedPeerId, text, replyTo })
       if (effectsSounds) sounds.messageOut()
+      replyTarget = null
+      stopTyping()
       setDraft('', 0)
       emojiOpen = false
     } catch (error) {
@@ -3454,7 +3639,7 @@
     messageMenu = {
       message,
       x: Math.min(event.clientX, window.innerWidth - 230),
-      y: Math.min(event.clientY, window.innerHeight - 20 - 35 * (1 + Number(canDeleteForEveryone(message)) + Number(canCopyMessage(message)))),
+      y: Math.max(8, Math.min(event.clientY, window.innerHeight - 20 - 46 * Number(canReact(message)) - 35 * (1 + Number(canDeleteForEveryone(message)) + Number(canCopyMessage(message)) + Number(canReply(message)) + Number(canEdit(message))))),
     }
   }
 
@@ -3923,9 +4108,17 @@
                 {@const sameSender = !!prev && prev.kind !== 'nudge' && prev.kind !== 'notice' && prev.mine === message.mine && (prev.senderPeerId || '') === (message.senderPeerId || '') && sameDay(prev.timestampMs, message.timestampMs)}
                 {@const next = messages[index + 1]}
                 {@const lastOfRun = !next || next.kind === 'nudge' || next.kind === 'notice' || next.mine !== message.mine || (next.senderPeerId || '') !== (message.senderPeerId || '') || !sameDay(next.timestampMs, message.timestampMs)}
-                <article class:mine={message.mine} class:file-message={message.kind === 'file'} class:deleted={message.deleted} class:continued={sameSender} class:last-of-run={lastOfRun} class:mentioned={!!activeGroup && !message.mine && !message.deleted && message.kind !== 'file' && mentionsMe(message.body)} class:fresh={isFresh(message)} class="message-line" oncontextmenu={(event) => openMessageMenu(event, message)}>
+                <article class:mine={message.mine} class:file-message={message.kind === 'file'} class:deleted={message.deleted} class:continued={sameSender} class:last-of-run={lastOfRun} class:mentioned={!!activeGroup && !message.mine && !message.deleted && message.kind !== 'file' && mentionsMe(message.body)} class:fresh={isFresh(message)} class="message-line" data-event-id={message.eventId} oncontextmenu={(event) => openMessageMenu(event, message)}>
                   {#if activeGroup && !message.mine && !sameSender}<strong class="message-sender" style={hue(message.senderPeerId)}>{senderName(message)}</strong>{/if}
                   <div class="bubble">
+                    {#if message.reply && !message.deleted}
+                      {@const quote = quoted(message.reply, messages)}
+                      {@const quotedId = message.reply.eventId}
+                      <button type="button" class="reply-quote" onclick={() => jumpToMessage(quotedId)}>
+                        {#if quote.author}<strong>{quote.author}</strong>{/if}
+                        <span>{quote.text || $t('msg.quotedMessage')}</span>
+                      </button>
+                    {/if}
                     {#if message.deleted}
                       <p class="deleted-message"><Trash2 size={13} /> {message.mine ? $t('msg.deletedByYou') : $t('msg.deletedMessage')}</p>
                     {:else if message.kind === 'file'}
@@ -3949,10 +4142,18 @@
                     {/if}
                     <span class="message-meta">
                       {#if message.relayed}<span class="relayed-badge" title={$t('msg.relayedHint')}><Share2 size={11} /></span>{/if}
+                      {#if message.edited && !message.deleted}<span class="edited-mark">{$t('msg.edited')}</span>{/if}
                       <time>{message.time}</time>
                       {#if message.mine && !message.failed && !message.deleted}{#if message.eventId && pendingIds.has(message.eventId)}<span class="pending-check" title={$t('msg.queuedHint')}><Check size={13} /></span>{:else}<span class="delivered-check" title={$t('msg.deliveredHint')}><CheckCheck class="sent-check" size={13} /></span>{/if}{/if}
                     </span>
                   </div>
+                  {#if message.reactions?.length && !message.deleted}
+                    <div class="reaction-row">
+                      {#each reactionGroups(message.reactions) as group}
+                        <button type="button" class="reaction-chip" class:mine={group.mine} title={group.names} onclick={() => react(message, group.emoji)}>{group.emoji}{#if group.count > 1}<span>{group.count}</span>{/if}</button>
+                      {/each}
+                    </div>
+                  {/if}
                   {#if message.failed}<span class="failed-badge" title={$t('msg.notDeliveredHint')}><TriangleAlert size={11} /> {$t('msg.notDelivered')}</span>{/if}
                 </article>
               {/if}
@@ -4223,6 +4424,17 @@
             <button class="transfer-cancel" aria-label={$t('composer.cancel')} title={$t('composer.cancel')} onclick={cancelFileTransfers}><X size={15} /></button>
           </div>
         {/if}
+        {#if activeContact && !activeGroup && typingPeers[activeContact.peerId]}
+          <div class="typing-line" aria-live="polite"><span class="typing-dots"><i></i><i></i><i></i></span>{$t('chat.typing', { name: composerName(activeContact.name) })}</div>
+        {/if}
+        {#if replyTarget || editTarget}
+          {@const target = editTarget || replyTarget}
+          <div class="compose-context">
+            {#if editTarget}<Pencil size={15} />{:else}<Reply size={15} />{/if}
+            <p><strong>{editTarget ? $t('composer.editing') : $t('composer.replyingTo', { name: target?.mine ? $t('msg.you') : target ? senderName(target) : '' })}</strong><span>{target?.body.slice(0, 140)}</span></p>
+            <button type="button" aria-label={$t('composer.cancel')} title={$t('composer.cancel')} onclick={cancelCompose}><X size={15} /></button>
+          </div>
+        {/if}
         <form class="composer" onsubmit={(event) => { event.preventDefault(); void sendMessage() }}>
           <div class="composer-field" class:disabled={!canSend}>
             <button type="button" class="composer-tool" class:active={emojiOpen && !emojiClosing} disabled={!canSend} aria-label={$t('toolbar.emoticon')} title={$t('toolbar.emoticon')} onclick={toggleEmojiPicker}>{#if isMobile && emojiOpen && !emojiClosing}<Keyboard size={20} />{:else}<Smile size={20} />{/if}</button>
@@ -4249,6 +4461,10 @@
                 }
                 if (event.key === 'Escape' && mentionQuery !== null) {
                   mentionQuery = null
+                  return
+                }
+                if (event.key === 'Escape' && (replyTarget || editTarget)) {
+                  cancelCompose()
                   return
                 }
                 if (event.key === 'Enter' && !event.shiftKey && !composing && !event.isComposing) {
@@ -4591,6 +4807,7 @@
                 <label class="settings-row"><span><strong>{$t('settings.nudgeSound.title')}</strong><small>{$t('settings.nudgeSound.desc')}</small></span><input type="checkbox" bind:checked={nudgeSound} /></label>
                 <label class="settings-row"><span><strong>{$t('settings.effectsSounds.title')}</strong><small>{$t('settings.effectsSounds.desc')}</small></span><input type="checkbox" bind:checked={effectsSounds} /></label>
                 <label class="settings-row"><span><strong>{$t('settings.notifications.title')}</strong><small>{$t('settings.notifications.desc')}</small></span><input type="checkbox" bind:checked={notificationsEnabled} onchange={() => { if (notificationsEnabled) void ensureNotifPermission() }} /></label>
+                <label class="settings-row"><span><strong>{$t('settings.typing.title')}</strong><small>{$t('settings.typing.desc')}</small></span><input type="checkbox" bind:checked={typingEnabled} /></label>
                 {#if notificationsEnabled}<label class="settings-row"><span><strong>{$t('settings.notificationContent.title')}</strong><small>{$t('settings.notificationContent.desc')}</small></span><input type="checkbox" bind:checked={notificationShowContent} /></label>{/if}
                 <label class="settings-row"><span><strong>{$t('settings.autostart.title')}</strong><small>{$t('settings.autostart.desc')}</small></span><input type="checkbox" checked={autostartEnabled} onchange={(e) => void setAutostart(e.currentTarget.checked)} /></label>
                 <label class="settings-row"><span><strong>{$t('settings.startMinimized.title')}</strong><small>{$t('settings.startMinimized.desc')}</small></span><input type="checkbox" bind:checked={startMinimized} /></label>
@@ -4804,6 +5021,19 @@
   {@const menu = messageMenu}
   <button class="context-scrim" aria-label={$t('ctx.close')} onclick={closeMessageMenu}></button>
   <div class="popup-menu contact-context-menu" style={`left:${menu.x}px;top:${menu.y}px`} role="menu">
+    {#if canReact(menu.message)}
+      <div class="reaction-picker" role="group" aria-label={$t('msg.react')}>
+        {#each quickReactions as emoji}
+          <button role="menuitem" class:chosen={menu.message.reactions?.some((reaction) => reaction.sender === 'self' && reaction.emoji === emoji)} onclick={() => react(menu.message, emoji)}>{emoji}</button>
+        {/each}
+      </div>
+    {/if}
+    {#if canReply(menu.message)}
+      <button role="menuitem" onclick={() => startReply(menu.message)}>{$t('msg.reply')}</button>
+    {/if}
+    {#if canEdit(menu.message)}
+      <button role="menuitem" onclick={() => startEdit(menu.message)}>{$t('msg.edit')}</button>
+    {/if}
     {#if canCopyMessage(menu.message)}
       <button role="menuitem" onclick={() => copyMessageText(menu.message)}>{$t('msg.copy')}</button>
     {/if}

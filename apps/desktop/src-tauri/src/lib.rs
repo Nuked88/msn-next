@@ -1163,6 +1163,7 @@ fn node_send_text(
     state: State<'_, NodeState>,
     peer_id: String,
     text: String,
+    reply_to: Option<String>,
 ) -> Result<(), String> {
     validate_outgoing_text(&text)?;
     send_command(
@@ -1170,6 +1171,79 @@ fn node_send_text(
         ClientCommand::SendText {
             peer: parse_peer(&peer_id)?,
             text,
+            reply_to: reply_to.filter(|id| valid_event_id(id)),
+        },
+    )
+}
+
+fn valid_event_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// `peer:<id>` or `group:<id>`, as the interface names a conversation.
+fn conversation_target(conversation: &str) -> Result<msnnext_core::Conversation, String> {
+    if !valid_conversation(conversation) {
+        return Err("invalid conversation".into());
+    }
+    match conversation.split_once(':') {
+        Some(("peer", peer)) => Ok(msnnext_core::Conversation::Peer(parse_peer(peer)?)),
+        Some(("group", group)) => Ok(msnnext_core::Conversation::Group(group.to_owned())),
+        _ => Err("invalid conversation".into()),
+    }
+}
+
+#[tauri::command(async)]
+fn node_edit_message(
+    state: State<'_, NodeState>,
+    conversation: String,
+    event_id: String,
+    text: String,
+) -> Result<(), String> {
+    validate_outgoing_text(&text)?;
+    if !valid_event_id(&event_id) {
+        return Err("invalid message id".into());
+    }
+    send_command(
+        &state,
+        ClientCommand::EditMessage {
+            target: conversation_target(&conversation)?,
+            event_id,
+            text,
+        },
+    )
+}
+
+#[tauri::command(async)]
+fn node_react(
+    state: State<'_, NodeState>,
+    conversation: String,
+    event_id: String,
+    emoji: String,
+) -> Result<(), String> {
+    if !valid_event_id(&event_id) || emoji.len() > 40 {
+        return Err("invalid reaction".into());
+    }
+    send_command(
+        &state,
+        ClientCommand::React {
+            target: conversation_target(&conversation)?,
+            event_id,
+            emoji,
+        },
+    )
+}
+
+#[tauri::command(async)]
+fn node_set_typing(
+    state: State<'_, NodeState>,
+    peer_id: String,
+    active: bool,
+) -> Result<(), String> {
+    send_command(
+        &state,
+        ClientCommand::SetTyping {
+            peer: parse_peer(&peer_id)?,
+            active,
         },
     )
 }
@@ -1509,9 +1583,17 @@ fn node_send_group_text(
     state: State<'_, NodeState>,
     group_id: String,
     text: String,
+    reply_to: Option<String>,
 ) -> Result<(), String> {
     validate_outgoing_text(&text)?;
-    send_command(&state, ClientCommand::SendGroupText { group_id, text })
+    send_command(
+        &state,
+        ClientCommand::SendGroupText {
+            group_id,
+            text,
+            reply_to: reply_to.filter(|id| valid_event_id(id)),
+        },
+    )
 }
 
 #[tauri::command(async)]
@@ -2285,6 +2367,9 @@ pub fn run() {
             node_update_group,
             node_leave_group,
             node_delete_group_message_for_everyone,
+            node_edit_message,
+            node_react,
+            node_set_typing,
             node_send_group_text,
             node_send_group_file,
             node_clear_group_conversation,

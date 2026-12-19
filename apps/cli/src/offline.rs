@@ -120,6 +120,8 @@ fn deposit_mark(target: PeerId, event: &ChatEvent) -> Option<[u8; 16]> {
         ChatEvent::GroupRelay(_) => 3,
         ChatEvent::GroupLeave(_) => 4,
         ChatEvent::DeleteMessage(_) => 5,
+        ChatEvent::EditMessage(_) => 6,
+        ChatEvent::Reaction(_) => 7,
         _ => return None,
     };
     let mut hasher = blake3::Hasher::new_derive_key("msnnext mailbox deposit v1");
@@ -570,6 +572,16 @@ impl Node {
                 contact,
                 leave,
             )?,
+            event @ (ChatEvent::EditMessage(_) | ChatEvent::Reaction(_)) => {
+                extras::relay_group_extra(
+                    &mut courier,
+                    history,
+                    known_contacts,
+                    known_devices,
+                    contact,
+                    event,
+                )
+            }
             _ => {}
         }
         Ok(())

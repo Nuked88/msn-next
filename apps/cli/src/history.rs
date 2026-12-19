@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::{error::Error, fs, path::Path};
 
 /// `(peer, direction, timestamp_ms)` di un evento in cronologia.
+/// Reazioni per id messaggio: coppie (mittente, emoji).
+pub type ReactionsByEvent = std::collections::HashMap<String, Vec<(String, String)>>;
 pub type EventMeta = (String, String, u64);
 
 pub struct History {
@@ -118,6 +120,21 @@ pub enum SyncOperation {
     SetReadMark {
         conversation: String,
         read_at_ms: u64,
+        changed_at_ms: u64,
+    },
+    /// Nuovo testo di un messaggio modificato dal suo autore.
+    EditEvent {
+        event_id: String,
+        body: String,
+        changed_at_ms: u64,
+    },
+    /// Reazione di `sender` (`self` o il peer id di chi ha reagito) a un
+    /// messaggio della conversazione `peer`. `emoji` vuota la toglie.
+    SetReaction {
+        event_id: String,
+        peer: String,
+        sender: String,
+        emoji: String,
         changed_at_ms: u64,
     },
 }
@@ -286,6 +303,15 @@ impl History {
             mark BLOB PRIMARY KEY,
             deposited_at_ms INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS reactions (
+            event_id TEXT NOT NULL,
+            peer TEXT NOT NULL,
+            sender TEXT NOT NULL,
+            emoji BLOB NOT NULL,
+            changed_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (event_id, sender)
+        );
+        CREATE INDEX IF NOT EXISTS reactions_peer ON reactions (peer);
         CREATE TABLE IF NOT EXISTS read_marks (
             conversation TEXT PRIMARY KEY,
             read_at_ms INTEGER NOT NULL
@@ -400,6 +426,112 @@ impl History {
             changed_at_ms,
         })?;
         Ok(())
+    }
+
+    /// Un messaggio della cronologia, con il suo contenuto.
+    pub fn event(&self, event_id: &str) -> Result<Option<Entry>, Box<dyn Error>> {
+        let row = self
+            .connection
+            .query_row(
+                "SELECT event_id, peer, direction, kind, body, timestamp_ms
+                 FROM events WHERE event_id = ?1",
+                [event_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Vec<u8>>(4)?,
+                        row.get::<_, u64>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((event_id, peer, direction, kind, body, timestamp_ms)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(Entry {
+            event_id,
+            peer,
+            direction,
+            kind,
+            body: String::from_utf8(self.unseal(&body)?)?,
+            timestamp_ms,
+        }))
+    }
+
+    /// Sostituisce il contenuto di un messaggio modificato dal suo autore
+    /// (qui e sugli altri dispositivi propri).
+    pub fn edit_event(
+        &self,
+        event_id: &str,
+        body: &str,
+        changed_at_ms: u64,
+    ) -> Result<(), Box<dyn Error>> {
+        self.commit_local(SyncOperation::EditEvent {
+            event_id: event_id.to_owned(),
+            body: body.to_owned(),
+            changed_at_ms,
+        })
+    }
+
+    /// Registra (o toglie, con `emoji` vuota) la reazione di `sender`.
+    pub fn set_reaction(
+        &self,
+        event_id: &str,
+        peer: &str,
+        sender: &str,
+        emoji: &str,
+        changed_at_ms: u64,
+    ) -> Result<(), Box<dyn Error>> {
+        self.commit_local(SyncOperation::SetReaction {
+            event_id: event_id.to_owned(),
+            peer: peer.to_owned(),
+            sender: sender.to_owned(),
+            emoji: emoji.to_owned(),
+            changed_at_ms,
+        })
+    }
+
+    /// Reazioni a un messaggio: `(chi, emoji)`, dalla più vecchia.
+    pub fn event_reactions(&self, event_id: &str) -> Result<Vec<(String, String)>, Box<dyn Error>> {
+        let mut statement = self.connection.prepare(
+            "SELECT sender, emoji FROM reactions WHERE event_id = ?1 ORDER BY changed_at_ms, sender",
+        )?;
+        let rows = statement
+            .query_map([event_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(sender, emoji)| Ok((sender, String::from_utf8(self.unseal(&emoji)?)?)))
+            .collect()
+    }
+
+    /// Reazioni di una conversazione, per messaggio.
+    pub fn reactions(&self, peer: &str) -> Result<ReactionsByEvent, Box<dyn Error>> {
+        let mut statement = self.connection.prepare(
+            "SELECT event_id, sender, emoji FROM reactions WHERE peer = ?1
+             ORDER BY changed_at_ms, sender",
+        )?;
+        let rows = statement
+            .query_map([peer], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut reactions = std::collections::HashMap::<String, Vec<(String, String)>>::new();
+        for (event_id, sender, emoji) in rows {
+            reactions
+                .entry(event_id)
+                .or_default()
+                .push((sender, String::from_utf8(self.unseal(&emoji)?)?));
+        }
+        Ok(reactions)
     }
 
     /// Metadati di un messaggio per validare una cancellazione in ingresso:
@@ -1271,7 +1403,9 @@ impl History {
                     SyncOperation::RecordEvent(_)
                     | SyncOperation::ClearConversation { .. }
                     | SyncOperation::DeleteEvent { .. }
-                    | SyncOperation::TombstoneEvent { .. } => {
+                    | SyncOperation::TombstoneEvent { .. }
+                    | SyncOperation::EditEvent { .. }
+                    | SyncOperation::SetReaction { .. } => {
                         result.conversations_changed = true;
                     }
                     SyncOperation::UpsertContact { .. } | SyncOperation::DeleteContact { .. } => {
@@ -1584,6 +1718,20 @@ impl History {
         }))
     }
 
+    /// Toglie modifiche e reazioni di un messaggio cancellato, anche dal log.
+    fn forget_event_extras(&self, event_id: &str) -> Result<(), Box<dyn Error>> {
+        self.connection
+            .execute("DELETE FROM reactions WHERE event_id = ?1", [event_id])?;
+        self.connection.execute(
+            "DELETE FROM sync_log WHERE peer = ?1 OR peer LIKE ?2",
+            params![
+                format!("account:edit:{event_id}"),
+                format!("account:reaction:{event_id}:%")
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Riscrive le righe del sync_log di un messaggio (`event_id`) o di una
     /// conversazione (`peer`) dopo una cancellazione.
     fn redact_sync_log(&self, column: &str, value: &str) -> Result<(), Box<dyn Error>> {
@@ -1710,6 +1858,7 @@ impl History {
                     params![event_id, changed_at_ms],
                 )?;
                 self.redact_sync_log("event_id", event_id)?;
+                self.forget_event_extras(event_id)?;
                 true
             }
             SyncOperation::TombstoneEvent {
@@ -1726,6 +1875,7 @@ impl History {
                     params![event_id, changed_at_ms],
                 )?;
                 self.redact_sync_log("event_id", event_id)?;
+                self.forget_event_extras(event_id)?;
                 true
             }
             SyncOperation::UpsertContact {
@@ -1787,6 +1937,25 @@ impl History {
                 if !self.accept_version(&entity, *changed_at_ms, op_id)? {
                     return Ok(false);
                 }
+                // Modifiche e reazioni dei messaggi che spariscono: via anche
+                // dal log, che altrimenti ne terrebbe il testo.
+                self.connection.execute(
+                    "DELETE FROM sync_log WHERE peer IN (
+                        SELECT 'account:edit:' || event_id FROM events
+                        WHERE peer = ?1 AND timestamp_ms <= ?2)",
+                    params![peer, changed_at_ms],
+                )?;
+                self.connection.execute(
+                    "DELETE FROM sync_log WHERE peer LIKE 'account:reaction:%'
+                     AND substr(peer, 18, 32) IN (
+                        SELECT event_id FROM events WHERE peer = ?1 AND timestamp_ms <= ?2)",
+                    params![peer, changed_at_ms],
+                )?;
+                self.connection.execute(
+                    "DELETE FROM reactions WHERE event_id IN (
+                        SELECT event_id FROM events WHERE peer = ?1 AND timestamp_ms <= ?2)",
+                    params![peer, changed_at_ms],
+                )?;
                 self.connection.execute(
                     "DELETE FROM events WHERE peer = ?1 AND timestamp_ms <= ?2",
                     params![peer, changed_at_ms],
@@ -1890,6 +2059,69 @@ impl History {
                      SET read_at_ms = MAX(read_at_ms, excluded.read_at_ms)",
                     params![conversation, read_at_ms],
                 )?;
+                true
+            }
+            SyncOperation::EditEvent {
+                event_id,
+                body,
+                changed_at_ms,
+            } => {
+                if !self.accept_version(&format!("edit:{event_id}"), *changed_at_ms, op_id)? {
+                    return Ok(false);
+                }
+                // Un messaggio cancellato resta cancellato.
+                self.connection.execute(
+                    "UPDATE events SET body = ?2 WHERE event_id = ?1 AND kind != 'deleted'",
+                    params![event_id, self.seal(body.as_bytes())?],
+                )?;
+                // Il testo di prima non resta nel log per i dispositivi
+                // collegati in futuro.
+                let rows = {
+                    let mut statement = self
+                        .connection
+                        .prepare("SELECT seq, payload FROM sync_log WHERE event_id = ?1")?;
+                    let rows = statement
+                        .query_map([event_id], |row| {
+                            Ok((row.get::<_, u64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    rows
+                };
+                for (seq, payload) in rows {
+                    let operation: SyncOperation =
+                        cbor4ii::serde::from_slice(&self.unseal(&payload)?)?;
+                    if let SyncOperation::RecordEvent(mut event) = operation {
+                        if event.kind != "deleted" {
+                            event.body = body.clone();
+                            self.rewrite_sync_row(seq, &SyncOperation::RecordEvent(event))?;
+                        }
+                    }
+                }
+                true
+            }
+            SyncOperation::SetReaction {
+                event_id,
+                peer,
+                sender,
+                emoji,
+                changed_at_ms,
+            } => {
+                let entity = format!("reaction:{event_id}:{sender}");
+                if !self.accept_version(&entity, *changed_at_ms, op_id)? {
+                    return Ok(false);
+                }
+                if emoji.is_empty() {
+                    self.connection.execute(
+                        "DELETE FROM reactions WHERE event_id = ?1 AND sender = ?2",
+                        params![event_id, sender],
+                    )?;
+                } else {
+                    self.connection.execute(
+                        "INSERT OR REPLACE INTO reactions (event_id, peer, sender, emoji, changed_at_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![event_id, peer, sender, self.seal(emoji.as_bytes())?, changed_at_ms],
+                    )?;
+                }
                 true
             }
         };
@@ -2019,6 +2251,10 @@ fn replaced_entity(operation: &SyncOperation) -> Option<String> {
         SyncOperation::SetReadMark { conversation, .. } => {
             Some(format!("account:read:{conversation}"))
         }
+        SyncOperation::EditEvent { event_id, .. } => Some(format!("account:edit:{event_id}")),
+        SyncOperation::SetReaction {
+            event_id, sender, ..
+        } => Some(format!("account:reaction:{event_id}:{sender}")),
         _ => None,
     }
 }
@@ -2089,6 +2325,17 @@ fn versioned_entity(operation: &mut SyncOperation) -> Option<(String, &mut u64)>
             changed_at_ms,
             ..
         } => Some((format!("read:{conversation}"), changed_at_ms)),
+        SyncOperation::EditEvent {
+            event_id,
+            changed_at_ms,
+            ..
+        } => Some((format!("edit:{event_id}"), changed_at_ms)),
+        SyncOperation::SetReaction {
+            event_id,
+            sender,
+            changed_at_ms,
+            ..
+        } => Some((format!("reaction:{event_id}:{sender}"), changed_at_ms)),
     }
 }
 

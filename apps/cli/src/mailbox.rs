@@ -376,6 +376,8 @@ mod tests {
             emoticons: Vec::new(),
             id: [7; 16],
             timestamp_ms: 1,
+            reply_to: None,
+            edited_at_ms: 0,
         })
     }
 

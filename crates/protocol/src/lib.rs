@@ -47,6 +47,9 @@ pub enum ChatEvent {
     /// Un partecipante lascia il gruppo: va al proprietario, che pubblica la
     /// nuova definizione.
     GroupLeave(GroupLeave),
+    EditMessage(EditRequest),
+    Reaction(Reaction),
+    Typing(Typing),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +257,69 @@ pub struct TextMessage {
     /// mostra l'ora in cui è stato scritto, non quella di consegna.
     #[serde(default)]
     pub timestamp_ms: u64,
+    /// Il messaggio a cui questo risponde, con un estratto per chi non lo
+    /// ha più in cronologia.
+    #[serde(default)]
+    pub reply_to: Option<ReplyRef>,
+    /// Istante dell'ultima modifica (0 = mai modificato).
+    #[serde(default)]
+    pub edited_at_ms: u64,
+}
+
+/// Massimo di un estratto citato, in byte.
+pub const MAX_REPLY_EXCERPT_BYTES: usize = 320;
+/// Massimo di una reazione, in byte (un'emoji, anche composta).
+pub const MAX_REACTION_BYTES: usize = 40;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyRef {
+    pub id: [u8; 16],
+    pub excerpt: String,
+}
+
+/// Modifica di un messaggio già inviato: solo l'autore, entro una finestra
+/// di tempo, come per la cancellazione "per tutti".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditRequest {
+    /// Id di questa modifica (un messaggio può essere modificato più volte).
+    pub op: [u8; 16],
+    /// Id del messaggio modificato.
+    pub id: [u8; 16],
+    pub text: String,
+    pub emoticons: Vec<EmoticonSpan>,
+    #[serde(default)]
+    pub group_id: Option<[u8; 16]>,
+    /// Nei gruppi, quando è il proprietario a inoltrare: l'autore.
+    #[serde(default)]
+    pub origin: Option<String>,
+    pub edited_at_ms: u64,
+}
+
+/// Reazione a un messaggio. `emoji` vuota la toglie. Ognuno ne ha una sola
+/// per messaggio: la nuova sostituisce la precedente.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reaction {
+    pub op: [u8; 16],
+    pub message_id: [u8; 16],
+    pub emoji: String,
+    #[serde(default)]
+    pub group_id: Option<[u8; 16]>,
+    /// Nei gruppi, quando è il proprietario a inoltrare: chi ha reagito.
+    #[serde(default)]
+    pub origin: Option<String>,
+    pub timestamp_ms: u64,
+}
+
+/// "Sta scrivendo": effimero, mai in coda né in cronologia.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Typing {
+    pub active: bool,
+}
+
+/// Una reazione (anche vuota, per toglierla) è breve e senza caratteri di
+/// controllo o spazi.
+pub fn validate_reaction(emoji: &str) -> bool {
+    emoji.len() <= MAX_REACTION_BYTES && !emoji.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,6 +378,7 @@ pub enum TriggerError {
 pub enum TextError {
     TooLong,
     InvalidSpan,
+    InvalidReply,
 }
 
 pub fn validate_text_message(message: &TextMessage) -> Result<(), TextError> {
@@ -331,6 +398,13 @@ pub fn validate_text_message(message: &TextMessage) -> Result<(), TextError> {
             return Err(TextError::InvalidSpan);
         }
         previous_end = end;
+    }
+    if message
+        .reply_to
+        .as_ref()
+        .is_some_and(|reply| reply.excerpt.len() > MAX_REPLY_EXCERPT_BYTES)
+    {
+        return Err(TextError::InvalidReply);
     }
     Ok(())
 }
@@ -508,6 +582,8 @@ mod tests {
                 emoticons: spans,
                 id: [0; 16],
                 timestamp_ms: 0,
+                reply_to: None,
+                edited_at_ms: 0,
             }),
             Ok(())
         );
@@ -524,6 +600,8 @@ mod tests {
             }],
             id: [0; 16],
             timestamp_ms: 0,
+            reply_to: None,
+            edited_at_ms: 0,
         };
         assert_eq!(validate_text_message(&message), Err(TextError::InvalidSpan));
     }

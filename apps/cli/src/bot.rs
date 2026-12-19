@@ -157,6 +157,7 @@ fn translate(command: BotCommand, data: &Path) -> Result<ClientCommand, String> 
         BotCommand::SendText { peer_id, text } => ClientCommand::SendText {
             peer: peer(&peer_id)?,
             text,
+            reply_to: None,
         },
         BotCommand::SendNudge { peer_id } => ClientCommand::SendNudge {
             peer: peer(&peer_id)?,
@@ -165,9 +166,11 @@ fn translate(command: BotCommand, data: &Path) -> Result<ClientCommand, String> 
             peer: peer(&peer_id)?,
             path,
         },
-        BotCommand::SendGroupText { group_id, text } => {
-            ClientCommand::SendGroupText { group_id, text }
-        }
+        BotCommand::SendGroupText { group_id, text } => ClientCommand::SendGroupText {
+            group_id,
+            text,
+            reply_to: None,
+        },
         BotCommand::SendGroupFile { group_id, path } => {
             ClientCommand::SendGroupFile { group_id, path }
         }
@@ -359,7 +362,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(
-            matches!(command, ClientCommand::SendText { peer, text } if peer.to_string() == PEER && text == "ciao")
+            matches!(command, ClientCommand::SendText { peer, text, .. } if peer.to_string() == PEER && text == "ciao")
         );
         assert!(matches!(
             parse_line(r#"{"type":"acceptAttachment","offerId":7}"#, data),
