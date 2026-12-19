@@ -9,6 +9,8 @@ mod gate;
 mod history;
 mod images;
 mod invite;
+mod mailbox;
+mod offline;
 mod root;
 
 use attachments::{
@@ -50,8 +52,8 @@ use msnnext_protocol::{
     resolve_emoticons, validate_text_message, validate_triggers, AccountProof, AttachmentCancel,
     AttachmentManifest, AvatarRequest, AvatarUpdate, ChatEvent, DeleteRequest, Emoticon,
     EmoticonOffer, EmoticonSpan, Envelope, GroupAttachmentOffer, GroupBan, GroupDefinition,
-    GroupLeave, GroupRelayMessage, GroupTextMessage, Mime, Nudge, NudgeRateLimit, PresenceUpdate,
-    ProtocolResponse, RevocationList, TextMessage, Trigger, PROTOCOL_VERSION,
+    GroupLeave, GroupRelayMessage, GroupTextMessage, MailboxKey, Mime, Nudge, NudgeRateLimit,
+    PresenceUpdate, ProtocolResponse, RevocationList, TextMessage, Trigger, PROTOCOL_VERSION,
 };
 use root::RootIdentity;
 use serde::Serialize;
@@ -105,8 +107,9 @@ const RELAY_MAX_CIRCUIT_BYTES: u64 = attachments::MAX_FILE_BYTES + 64 * 1024 * 1
 /// nuovo circuito grazie al resume a chunk.
 const RELAY_MAX_CIRCUIT_DURATION: Duration = Duration::from_secs(6 * 60 * 60);
 /// Circuiti aperti per peer sorgente: limita quanto un singolo estraneo può
-/// occupare il relay pubblico.
-const RELAY_MAX_CIRCUITS_PER_PEER: usize = 8;
+/// occupare il relay pubblico. Chi nasconde il proprio IP ne apre uno per
+/// ogni contatto online, quindi 8 non bastavano.
+const RELAY_MAX_CIRCUITS_PER_PEER: usize = 32;
 /// I default di libp2p (16 circuiti, 128 prenotazioni) bastano a pochi
 /// utenti: oltre, chi è dietro NAT resta irraggiungibile.
 const RELAY_MAX_CIRCUITS: usize = 1024;
@@ -796,6 +799,8 @@ mod behaviour {
             request_response::cbor::Behaviour<SealedDeviceMessage, SealedDeviceMessage>,
         pub(crate) invite:
             request_response::cbor::Behaviour<invite::InviteRequest, invite::InviteResponse>,
+        pub(crate) mailbox:
+            request_response::cbor::Behaviour<mailbox::MailboxRequest, mailbox::MailboxResponse>,
         pub(crate) mdns: Toggle<mdns::tokio::Behaviour>,
         pub(crate) identify: identify::Behaviour,
         pub(crate) kad: kad::Behaviour<kad::store::MemoryStore>,
@@ -977,6 +982,18 @@ fn build_behaviour(
                     ProtocolSupport::Outbound
                 } else {
                     ProtocolSupport::Full
+                },
+            )],
+            request_response::Config::default(),
+        ),
+        // Casella offline: il relay la serve, i client la usano soltanto.
+        mailbox: request_response::cbor::Behaviour::new(
+            [(
+                StreamProtocol::new("/msnnext/mailbox/1"),
+                if relay_server_enabled {
+                    ProtocolSupport::Inbound
+                } else {
+                    ProtocolSupport::Outbound
                 },
             )],
             request_response::Config::default(),
@@ -1293,10 +1310,14 @@ async fn run_node(
     // Estensioni (minuscole, senza punto) accettate automaticamente. Vuoto = off.
     let auto_accept_extensions = HashSet::<String>::new();
     // Stato di presenza comunicato ai contatti: "online" | "busy" | "away".
+    let mailbox_state = offline::State::new(&history, args.mailbox && !args.relay_server)?;
     let presence_status = OwnPresence {
         status: String::from("online"),
         bot: args.bot,
+        mailbox: mailbox_state.public_key(),
     };
+    let mut mailbox_tick = tokio::time::interval(offline::TICK);
+    mailbox_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // (peer, chiave, rinnovo di una sessione attiva)
     let pending_inbound_handshakes =
         HashMap::<request_response::InboundRequestId, (PeerId, SessionKey, bool)>::new();
@@ -1565,6 +1586,8 @@ async fn run_node(
         account_state_seeded: false,
         device_sync_tick,
         handshake_tick,
+        mailbox: mailbox_state,
+        mailbox_tick,
         args,
         commands,
         events,
@@ -1585,6 +1608,7 @@ async fn run_node(
             _ = node.device_sync_tick.tick(), if !node.online_devices.is_empty() => node.on_device_sync_tick(),
             _ = node.delivery_tick.tick(), if !node.pending_messages.is_empty() => node.on_delivery_tick(),
             _ = node.handshake_tick.tick(), if !node.peers.is_empty() => node.on_handshake_tick(),
+            _ = node.mailbox_tick.tick() => node.on_mailbox_tick(),
             _ = wait_for_reconnect(next_reconnect.map(|(_, deadline)| deadline)) => node.on_reconnect_due(next_reconnect),
             line = node.lines.next_line(), if node.stdin_open => node.on_stdin_line(line?),
             command = node.commands.recv(), if node.commands_open => node.on_command(command),
@@ -1832,6 +1856,8 @@ struct Node {
     device_sync_tick: tokio::time::Interval,
     revoked_devices: HashSet<PeerId>,
     handshake_tick: tokio::time::Interval,
+    mailbox: offline::State,
+    mailbox_tick: tokio::time::Interval,
     args: ClientConfig,
     commands: mpsc::UnboundedReceiver<ClientCommand>,
     events: mpsc::UnboundedSender<ClientEvent>,
@@ -2801,6 +2827,9 @@ impl Node {
         event: SwarmEvent<BehaviourEvent>,
     ) -> Result<LoopFlow, Box<dyn Error>> {
         let Node {
+            presence_status,
+            account_proof,
+            own_avatar_id,
             ml_dsa_identity,
             contact_identity,
             history,
@@ -3174,6 +3203,21 @@ impl Node {
                         }
                         pending_handshakes.install(sessions, peer, session, false);
                         log::info!("handshake ibrido completato (responder): {peer}");
+                        send_event(
+                            swarm,
+                            sessions,
+                            contact_devices,
+                            peer,
+                            local_peer_id,
+                            sent_numbers,
+                            ChatEvent::Presence(presence_update(
+                                display_name,
+                                presence_status,
+                                true,
+                                account_proof,
+                                own_avatar_id,
+                            )),
+                        );
                         let contact = contact_devices.canonical(peer);
                         let _ = events.send(ClientEvent::ContactUpdated {
                             contact: ClientContact {
@@ -3367,6 +3411,9 @@ impl Node {
                 log::info!("hole punching: {event:?}");
             }
             SwarmEvent::Behaviour(BehaviourEvent::Ping(_)) => {}
+            SwarmEvent::Behaviour(BehaviourEvent::Mailbox(event)) => {
+                return self.on_mailbox_event(event)
+            }
             SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(discovered))) => {
                 for (peer_id, address) in discovered {
                     let base = split_peer_address(&address)
@@ -4151,6 +4198,13 @@ impl Node {
                                         now_ms(),
                                     )?;
                                 }
+                                // La chiave di casella vale solo se arriva
+                                // dal canale cifrato di un contatto.
+                                if known_contacts.contains(&contact)
+                                    && !known_devices.contains_key(&peer)
+                                {
+                                    offline::remember_key(history, peer, presence)?;
+                                }
                             }
                             // Un reinvio dopo un timeout può far arrivare due volte
                             // lo stesso messaggio: confermalo senza mostrarlo di nuovo.
@@ -4552,7 +4606,11 @@ impl Node {
                                 );
                                 handshake_retries.remove(&peer);
                                 log::info!("handshake ibrido completato: {peer}");
-                                if rekey {
+                                // Presence dentro il canale cifrato: fa usare
+                                // subito al responder una sessione rinnovata e
+                                // porta ciò che vale solo se autenticato (la
+                                // chiave della casella offline).
+                                {
                                     send_event(
                                         swarm,
                                         sessions,
@@ -8771,12 +8829,17 @@ fn exchange_avatars(
 struct OwnPresence {
     status: String,
     bot: bool,
+    /// Chiave della casella offline, se l'utente la usa.
+    mailbox: Option<MailboxKey>,
 }
 
 /// Ciò che serve a `presence_update`: lo stato del nodo, o una stringa nei test.
 trait PresenceState {
     fn status(&self) -> &str;
     fn bot(&self) -> bool;
+    fn mailbox(&self) -> Option<MailboxKey> {
+        None
+    }
 }
 
 impl PresenceState for OwnPresence {
@@ -8785,6 +8848,9 @@ impl PresenceState for OwnPresence {
     }
     fn bot(&self) -> bool {
         self.bot
+    }
+    fn mailbox(&self) -> Option<MailboxKey> {
+        self.mailbox.clone()
     }
 }
 
@@ -8811,6 +8877,7 @@ fn presence_update<S: PresenceState + ?Sized>(
         account: account.clone(),
         avatar: *avatar,
         bot: status.bot(),
+        mailbox: status.mailbox(),
     }
 }
 
@@ -9740,7 +9807,12 @@ fn validate_envelope(
     {
         return Err("sequenza messaggi non valida");
     }
-    match &envelope.event {
+    validate_event(&envelope.event)
+}
+
+/// Controlli sul contenuto di un evento, da qualunque canale arrivi.
+fn validate_event(event: &ChatEvent) -> Result<(), &'static str> {
+    match event {
         ChatEvent::Text(message) => {
             validate_text_message(message).map_err(|_| "messaggio di testo non valido")
         }
@@ -12415,6 +12487,9 @@ pub struct ClientConfig {
     /// "Nascondi il mio IP": con i contatti si parla solo attraverso il
     /// relay, mai con una connessione diretta.
     hide_ip: bool,
+    /// Casella offline sul relay: i contatti possono lasciarvi messaggi
+    /// cifrati quando non siamo raggiungibili, e noi a loro.
+    mailbox: bool,
     identity: PathBuf,
     identity_bytes: Option<Vec<u8>>,
     ml_dsa_seed: Option<[u8; 32]>,
@@ -12444,6 +12519,12 @@ impl ClientConfig {
     /// contatti, tutto passa dal relay (più lento, soprattutto per i file).
     pub fn with_hide_ip(mut self, hide_ip: bool) -> Self {
         self.hide_ip = hide_ip;
+        self
+    }
+
+    /// Spegne o accende la casella offline (accesa se non si dice altro).
+    pub fn with_mailbox(mut self, mailbox: bool) -> Self {
+        self.mailbox = mailbox;
         self
     }
 
@@ -12515,6 +12596,7 @@ impl ClientConfig {
             relay_server: false,
             lan_discovery: true,
             hide_ip: false,
+            mailbox: true,
             identity: data_dir.join("identity.key"),
             identity_bytes: None,
             ml_dsa_seed: None,
@@ -12558,6 +12640,7 @@ impl ClientConfig {
         let mut downloads = PathBuf::from(".msnnext/downloads");
         let mut history = PathBuf::from(".msnnext/history.db");
         let mut notifications = false;
+        let mut mailbox = true;
         let mut name = std::env::var("USERNAME").unwrap_or_else(|_| "Amico".into());
         let mut args = args.into_iter().map(Into::into);
         while let Some(flag) = args.next() {
@@ -12581,6 +12664,7 @@ impl ClientConfig {
                 "--downloads" => downloads = value.into(),
                 "--history" => history = value.into(),
                 "--notify" => notifications = value.parse()?,
+                "--mailbox" => mailbox = value.parse()?,
                 "--name" => name = value,
                 _ => return Err(format!("opzione sconosciuta: {flag}").into()),
             }
@@ -12597,6 +12681,7 @@ impl ClientConfig {
             relay_server,
             lan_discovery: true,
             hide_ip: false,
+            mailbox,
             identity,
             identity_bytes: None,
             ml_dsa_seed: None,
@@ -14885,6 +14970,61 @@ mod tests {
                 });
                 bob.until_text("passo dal relay").await;
                 alice.shutdown().await;
+                bob.shutdown().await;
+                relay.shutdown().await;
+            })
+            .await;
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// Casella offline: Bob è spento quando Alice scrive, e Alice è spenta
+    /// quando Bob torna. Il messaggio aspetta, cifrato, sul relay.
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(windows, ignore = "il teardown libp2p può bloccare l'harness Windows")]
+    async fn offline_message_waits_on_the_relay() {
+        let root = test_root("mailbox");
+        let relay_port = available_udp_port();
+        let relay_listen: Multiaddr = format!("/ip4/127.0.0.1/udp/{relay_port}/quic-v1")
+            .parse()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let mut relay_config =
+                    loopback_config("Mininodo", &root.join("relay"), Some(relay_listen.clone()));
+                relay_config.relay_server = true;
+                let relay = TestNode::start(relay_config).await;
+                let relay_address = relay_listen.clone().with(Protocol::P2p(relay.peer));
+                let client = |name: &str| {
+                    let mut config = loopback_config(name, &root.join(name), None);
+                    config.bootstrap = vec![relay_address.clone()];
+                    config.relays = vec![relay_address.clone()];
+                    config
+                };
+                let mut alice = TestNode::start(client("alice")).await;
+                let mut bob = TestNode::start(client("bob")).await;
+                connect_pair(&mut alice, &mut bob).await;
+                // La chiave di casella di Bob arriva con la presence cifrata.
+                alice.send(ClientCommand::SendText {
+                    peer: bob.peer,
+                    text: "ci sei?".into(),
+                });
+                bob.until_text("ci sei?").await;
+                let bob_peer = bob.peer;
+                bob.shutdown().await;
+
+                alice.send(ClientCommand::SendText {
+                    peer: bob_peer,
+                    text: "letto dopo".into(),
+                });
+                // Tempo per accorgersi che Bob è offline e depositare.
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                alice.shutdown().await;
+
+                let mut bob = TestNode::start(client("bob")).await;
+                assert_eq!(bob.peer, bob_peer);
+                let received = bob.until_text("letto dopo").await;
+                assert_eq!(received.direction, "in");
                 bob.shutdown().await;
                 relay.shutdown().await;
             })

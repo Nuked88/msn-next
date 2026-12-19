@@ -417,6 +417,10 @@
   const hideIpKey = 'msnnext-hide-ip-v1'
   let hideIp = typeof localStorage !== 'undefined' && localStorage.getItem(hideIpKey) === '1'
   $: if (typeof localStorage !== 'undefined') localStorage.setItem(hideIpKey, hideIp ? '1' : '0')
+  // Casella offline sul relay: accesa finché l'utente non la spegne.
+  const mailboxKey = 'msnnext-mailbox-v1'
+  let offlineMailbox = typeof localStorage === 'undefined' || localStorage.getItem(mailboxKey) !== '0'
+  $: if (typeof localStorage !== 'undefined') localStorage.setItem(mailboxKey, offlineMailbox ? '1' : '0')
   let searchQuery = ''
   let messageText = ''
   let contactLink = ''
@@ -2643,6 +2647,7 @@
           connect: directAddress.trim() || null,
           relay: relayAddress.trim() || null,
           hideIp,
+          mailbox: offlineMailbox,
         },
       })
       await syncNotificationMutes()
@@ -4692,6 +4697,7 @@
               <label class="settings-field">{$t('settings.network.relay')}<input bind:value={relayAddress} maxlength="1024" placeholder={$t('settings.network.relayPlaceholder')} /><small>{$t('settings.network.relayHint')}</small></label>
               <div class="settings-list">
                 <label class="settings-row"><span><strong>{$t('settings.network.hideIp.title')}</strong><small>{$t('settings.network.hideIp.desc')}</small></span><input type="checkbox" bind:checked={hideIp} /></label>
+                <label class="settings-row"><span><strong>{$t('settings.network.mailbox.title')}</strong><small>{$t('settings.network.mailbox.desc')}</small></span><input type="checkbox" bind:checked={offlineMailbox} /></label>
               </div>
               <button class="security-settings-row" onclick={() => securityIntroOpen = true}><ShieldCheck size={19} /><span><strong>{$t('settings.network.security.title')}</strong><small>{$t('settings.network.security.desc')}</small></span><ExternalLink size={15} /></button>
             </section>

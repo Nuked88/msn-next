@@ -55,7 +55,8 @@ A P2P desktop messenger inspired by MSN Messenger. Its goal is to keep text, nud
 - password-encrypted backups to recover account, contacts, and history on a new PC; restoring retains a distinct local Peer ID;
 - Ed25519- and ML-DSA-65-signed v2 contact links; QR uses a compact Ed25519-signed v3 card because an ML-DSA-65 signature does not fit in one QR code, while retaining v1 card support;
 - restrictive WebView CSP and a fingerprint displayed in the GUI;
-- public mininode preconfigured as bootstrap and Circuit Relay v2 for clients behind CGNAT; it does not store messages.
+- public mininode preconfigured as bootstrap and Circuit Relay v2 for clients behind CGNAT;
+- offline mailbox on the mininode: text messages for an unreachable contact wait there for up to 14 days, sealed for the recipient's mailbox key (X25519 + ML-KEM-768) and signed by the sender (Ed25519 + ML-DSA-65). The relay cannot read them but sees sender, recipient, and size. It can be turned off in the network settings.
 
 ## What works today
 
@@ -107,7 +108,7 @@ The original file sent is not copied into the msnnext archive: it is read in chu
 - automatic reconnection still needs long-running tests on two PCs and different networks;
 - hole punching and relay fallback have not been tested across two real NATs;
 - there is only one preconfigured public relay, so there is currently no redundancy if the VPS is unavailable;
-- offline messages do not exist: at least one device must be reachable;
+- offline messages cover text, group text, and deletions only: files, nudges, and custom emoticon images still need both sides online, and a contact receives them only after one secure session (that is when mailbox keys are exchanged);
 - the mininode coordinates reachability and relay but does not retain synchronized data; without overlapping online time between two devices, no synchronization occurs;
 - multi-device pairing and synchronization still need testing on two real installations behind different NATs;
 - avatar, personal name, groups, contact rename, and contact removal are available; personal status and blocking remain incomplete.

@@ -352,6 +352,8 @@
   "settings.network.relayPlaceholder": "Usa il mininodo msnnext",
   "settings.network.hideIp.title": "Nascondi il mio IP ai contatti",
   "settings.network.hideIp.desc": "Tutto passa dal relay e i contatti non vedono il tuo indirizzo IP. È più lento, soprattutto per i file, e non funziona la scoperta in rete locale. Vale dal prossimo avvio dell'app.",
+  "settings.network.mailbox.title": "Messaggi offline sul relay",
+  "settings.network.mailbox.desc": "Se tu o un contatto siete offline, i messaggi di testo aspettano cifrati sul relay per 14 giorni al massimo. Il relay non può leggerli, ma sa chi li lascia e per chi. Spegnendola i messaggi arrivano solo quando siete online insieme. Vale dal prossimo avvio dell'app.",
   "settings.network.relayHint": "Lascia vuoto per usare il mininodo pubblico. Puoi indicarne più di uno separati da virgola: se uno non risponde si usano gli altri. Riconnettiti dopo averlo cambiato.",
   "settings.network.security.title": "Protezione dei tuoi dati",
   "settings.network.security.desc": "Cifratura, identità locale e limiti del modello di sicurezza",

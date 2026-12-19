@@ -352,6 +352,8 @@
   "settings.network.relayPlaceholder": "Use the msnnext mini-node",
   "settings.network.hideIp.title": "Hide my IP from contacts",
   "settings.network.hideIp.desc": "Everything goes through the relay and contacts never see your IP address. It is slower, especially for files, and local network discovery is off. Applies the next time the app starts.",
+  "settings.network.mailbox.title": "Offline messages on the relay",
+  "settings.network.mailbox.desc": "If you or a contact are offline, text messages wait encrypted on the relay for up to 14 days. The relay cannot read them, but it knows who leaves them and for whom. With this off, messages arrive only while you are both online. Applies from the next app start.",
   "settings.network.relayHint": "Leave empty to use the public mini-node. You can list several, separated by commas: if one is down the others are used. Reconnect after changing it.",
   "settings.network.security.title": "Protecting your data",
   "settings.network.security.desc": "Encryption, local identity and security model limits",

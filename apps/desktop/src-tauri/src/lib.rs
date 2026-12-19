@@ -165,6 +165,13 @@ struct NodeConfig {
     /// "Nascondi il mio IP": con i contatti solo attraverso il relay.
     #[serde(default)]
     hide_ip: bool,
+    /// Casella offline sul relay (accesa se l'interfaccia non dice altro).
+    #[serde(default = "enabled")]
+    mailbox: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 #[derive(Deserialize, Serialize)]
@@ -833,8 +840,9 @@ async fn node_start(
     let account_key_dir = data_dir.clone();
     let profile_dir = data_dir.clone();
     let hide_ip = config.hide_ip;
+    let mailbox = config.mailbox;
     let client_config = ClientConfig::desktop(config.name, data_dir, config.connect, config.relay)
-        .map(|config| config.with_hide_ip(hide_ip))
+        .map(|config| config.with_hide_ip(hide_ip).with_mailbox(mailbox))
         .and_then(|config| config.with_identity_bytes(identity.classic, identity.ml_dsa_seed))
         .map(|config| {
             config.with_account_key(account_key, move |key| {
