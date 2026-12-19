@@ -14,6 +14,12 @@
 #   alto e gli ultimi messaggi finiscono sotto la status bar). MainActivity
 #   invece ridimensiona la WebView sopra la tastiera (adjustResize + padding
 #   dell'inset IME) e passa all'interfaccia gli inset veri delle barre.
+# - connessione in background: appena l'app non è più in primo piano Android
+#   ne congela il processo, e senza server push non arriverebbe più nulla.
+#   KeepAliveService è un servizio in primo piano (tipo specialUse, con la sua
+#   notifica fissa) che tiene vivo il processo finché l'app resta tra le
+#   recenti; chiuderla dalle recenti ferma anche il servizio (stopWithTask).
+#   L'utente può spegnerlo dalle impostazioni (ponte MsnNativeBackground).
 # Idempotente: si può rilanciare dopo ogni `android init`.
 # Uso: scripts/patch-android-project.sh [apps/desktop/src-tauri/gen/android]
 set -euo pipefail
@@ -119,6 +125,131 @@ if [[ -z "$ACTIVITY" ]]; then
   exit 1
 fi
 PACKAGE_LINE="$(grep -m1 '^package ' "$ACTIVITY")"
+
+# Servizio in primo piano per restare collegati in background.
+for permission in FOREGROUND_SERVICE FOREGROUND_SERVICE_SPECIAL_USE POST_NOTIFICATIONS; do
+  if ! grep -q "android.permission.$permission\"" "$MANIFEST"; then
+    perl -0pi -e 's|(\n\s*<application)|\n    <uses-permission android:name="android.permission.'"$permission"'" />$1|' "$MANIFEST"
+    grep -q "android.permission.$permission\"" "$MANIFEST" || {
+      echo "Impossibile aggiungere $permission a $MANIFEST" >&2
+      exit 1
+    }
+  fi
+done
+if ! grep -q 'android:name=".KeepAliveService"' "$MANIFEST"; then
+  perl -0pi -e 's|(\n\s*</application>)|\n        <service\n            android:name=".KeepAliveService"\n            android:exported="false"\n            android:stopWithTask="true"\n            android:foregroundServiceType="specialUse">\n            <property\n                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"\n                android:value="Keeps the peer-to-peer connection open to receive messages: the app has no push server." />\n        </service>$1|' "$MANIFEST"
+  grep -q 'android:name=".KeepAliveService"' "$MANIFEST" || {
+    echo "Impossibile dichiarare KeepAliveService in $MANIFEST" >&2
+    exit 1
+  }
+fi
+mkdir -p "$MAIN/res/drawable"
+cat > "$MAIN/res/drawable/ic_msnnext_status.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4,3h16a2,2 0,0 1,2 2v11a2,2 0,0 1,-2 2H9l-5,4v-4a2,2 0,0 1,-2 -2V5a2,2 0,0 1,2 -2z" />
+</vector>
+XML
+{
+  echo "$PACKAGE_LINE"
+  cat <<'KOTLIN'
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import java.util.Locale
+
+// msnnext: generata da scripts/patch-android-project.sh, non modificarla qui.
+// Servizio in primo piano che tiene vivo il processo (e quindi il nodo P2P)
+// mentre l'app è in background. Non fa altro: la rete resta nel core Rust.
+class KeepAliveService : Service() {
+  override fun onBind(intent: Intent?): IBinder? = null
+
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    val italian = Locale.getDefault().language == "it"
+    if (Build.VERSION.SDK_INT >= 26) {
+      val channel = NotificationChannel(
+        CHANNEL,
+        if (italian) "Connessione in background" else "Background connection",
+        NotificationManager.IMPORTANCE_LOW
+      )
+      channel.setShowBadge(false)
+      getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+    }
+    val open = PendingIntent.getActivity(
+      this,
+      0,
+      Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+    val notification = NotificationCompat.Builder(this, CHANNEL)
+      .setSmallIcon(R.drawable.ic_msnnext_status)
+      .setContentTitle("msnnext")
+      .setContentText(if (italian) "Connesso per ricevere i messaggi" else "Connected to receive messages")
+      .setOngoing(true)
+      .setShowWhen(false)
+      .setPriority(NotificationCompat.PRIORITY_LOW)
+      .setContentIntent(open)
+      .build()
+    return try {
+      if (Build.VERSION.SDK_INT >= 34) {
+        startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+      } else {
+        startForeground(NOTIFICATION_ID, notification)
+      }
+      START_STICKY
+    } catch (error: Exception) {
+      // Avvio non consentito in questo momento (app non visibile): si
+      // riprova alla prossima apertura.
+      stopSelf()
+      START_NOT_STICKY
+    }
+  }
+
+  companion object {
+    private const val CHANNEL = "msnnext-background"
+    private const val NOTIFICATION_ID = 0x6d736e
+    private const val PREFERENCES = "msnnext-native"
+    private const val ENABLED = "background"
+
+    fun enabled(context: Context): Boolean =
+      context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).getBoolean(ENABLED, true)
+
+    fun setEnabled(context: Context, enabled: Boolean) {
+      context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).edit().putBoolean(ENABLED, enabled).apply()
+      apply(context)
+    }
+
+    // Avvia o ferma il servizio secondo la scelta dell'utente. Va chiamata
+    // con l'app visibile: da Android 12 un servizio in primo piano non parte
+    // dal background.
+    fun apply(context: Context) {
+      val intent = Intent(context, KeepAliveService::class.java)
+      try {
+        if (enabled(context)) ContextCompat.startForegroundService(context, intent)
+        else context.stopService(intent)
+      } catch (error: Exception) {
+        // Senza servizio l'app funziona come prima: solo in primo piano.
+      }
+    }
+  }
+}
+KOTLIN
+} > "$(dirname "$ACTIVITY")/KeepAliveService.kt"
 {
   echo "$PACKAGE_LINE"
   cat <<'KOTLIN'
@@ -162,9 +293,16 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  override fun onStart() {
+    super.onStart()
+    // L'app è visibile: è il momento in cui il servizio può partire.
+    KeepAliveService.apply(this)
+  }
+
   override fun onWebViewCreate(webView: WebView) {
     this.webView = webView
     webView.addJavascriptInterface(InsetsBridge(), "MsnNativeInsets")
+    webView.addJavascriptInterface(BackgroundBridge(), "MsnNativeBackground")
     findViewById<View>(android.R.id.content)?.let { ViewCompat.requestApplyInsets(it) }
   }
 
@@ -172,6 +310,17 @@ class MainActivity : TauriActivity() {
     val target = webView ?: return
     val json = insetsJson
     target.post { target.evaluateJavascript("window.__msnInsets && window.__msnInsets($json)", null) }
+  }
+
+  // Impostazione "resta collegato in background".
+  inner class BackgroundBridge {
+    @JavascriptInterface
+    fun isEnabled(): Boolean = KeepAliveService.enabled(this@MainActivity)
+
+    @JavascriptInterface
+    fun setEnabled(enabled: Boolean) {
+      runOnUiThread { KeepAliveService.setEnabled(this@MainActivity, enabled) }
+    }
   }
 
   inner class InsetsBridge {
@@ -190,4 +339,4 @@ class MainActivity : TauriActivity() {
 KOTLIN
 } > "$ACTIVITY"
 
-echo "Progetto Android pronto per gli aggiornamenti APK: $PROJECT"
+echo "Progetto Android pronto (aggiornamenti APK, servizio in background): $PROJECT"

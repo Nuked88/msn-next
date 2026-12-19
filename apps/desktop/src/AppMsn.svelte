@@ -417,6 +417,16 @@
   const hideIpKey = 'msnnext-hide-ip-v1'
   let hideIp = typeof localStorage !== 'undefined' && localStorage.getItem(hideIpKey) === '1'
   $: if (typeof localStorage !== 'undefined') localStorage.setItem(hideIpKey, hideIp ? '1' : '0')
+  // Android: servizio in primo piano che tiene collegata l'app in background.
+  // La scelta vive nel lato nativo (MainActivity), che avvia il servizio.
+  type BackgroundBridge = { isEnabled?: () => boolean; setEnabled?: (enabled: boolean) => void }
+  const backgroundBridge = (): BackgroundBridge | undefined =>
+    typeof window === 'undefined' ? undefined : (window as unknown as { MsnNativeBackground?: BackgroundBridge }).MsnNativeBackground
+  const backgroundSupported = isAndroid && !!backgroundBridge()?.setEnabled
+  let stayConnected = backgroundSupported ? backgroundBridge()?.isEnabled?.() !== false : false
+  function setStayConnected() {
+    try { backgroundBridge()?.setEnabled?.(stayConnected) } catch { /* ponte assente: niente da fare */ }
+  }
   // Casella offline sul relay: accesa finché l'utente non la spegne.
   const mailboxKey = 'msnnext-mailbox-v1'
   let offlineMailbox = typeof localStorage === 'undefined' || localStorage.getItem(mailboxKey) !== '0'
@@ -4697,6 +4707,9 @@
               <label class="settings-field">{$t('settings.network.relay')}<input bind:value={relayAddress} maxlength="1024" placeholder={$t('settings.network.relayPlaceholder')} /><small>{$t('settings.network.relayHint')}</small></label>
               <div class="settings-list">
                 <label class="settings-row"><span><strong>{$t('settings.network.hideIp.title')}</strong><small>{$t('settings.network.hideIp.desc')}</small></span><input type="checkbox" bind:checked={hideIp} /></label>
+                {#if backgroundSupported}
+                  <label class="settings-row"><span><strong>{$t('settings.network.background.title')}</strong><small>{$t('settings.network.background.desc')}</small></span><input type="checkbox" bind:checked={stayConnected} onchange={setStayConnected} /></label>
+                {/if}
                 <label class="settings-row"><span><strong>{$t('settings.network.mailbox.title')}</strong><small>{$t('settings.network.mailbox.desc')}</small></span><input type="checkbox" bind:checked={offlineMailbox} /></label>
               </div>
               <button class="security-settings-row" onclick={() => securityIntroOpen = true}><ShieldCheck size={19} /><span><strong>{$t('settings.network.security.title')}</strong><small>{$t('settings.network.security.desc')}</small></span><ExternalLink size={15} /></button>

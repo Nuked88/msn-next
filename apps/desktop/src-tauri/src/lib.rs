@@ -25,6 +25,8 @@ use tauri::{
 };
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
+#[cfg(target_os = "android")]
+mod android_keystore;
 mod android_update;
 mod app_lock;
 mod picked_files;
@@ -444,7 +446,7 @@ mod macos_identity_tests {
     }
 }
 
-#[cfg(not(desktop))]
+#[cfg(all(not(desktop), not(target_os = "android")))]
 fn load_identity_secret(data_dir: &Path) -> Result<Option<Vec<u8>>, String> {
     let path = data_dir.join("identity.v1.json");
     if path.exists() {
@@ -456,11 +458,179 @@ fn load_identity_secret(data_dir: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-#[cfg(not(desktop))]
+#[cfg(all(not(desktop), not(target_os = "android")))]
 fn save_identity_secret(data_dir: &Path, bytes: &[u8]) -> Result<(), String> {
-    // ponytail: mobile secret sits unencrypted in app-private storage; wrap it
-    // with an Android Keystore-held key in Phase 1.
+    // ponytail: on iOS the secret sits unencrypted in app-private storage.
     std::fs::write(data_dir.join("identity.v1.json"), bytes).map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "android")]
+const ANDROID_WRAP: wrapped_identity::Wrap = wrapped_identity::Wrap {
+    encrypt: android_keystore::encrypt,
+    decrypt: android_keystore::decrypt,
+};
+
+#[cfg(target_os = "android")]
+fn load_identity_secret(data_dir: &Path) -> Result<Option<Vec<u8>>, String> {
+    wrapped_identity::load(data_dir, &ANDROID_WRAP)
+}
+
+#[cfg(target_os = "android")]
+fn save_identity_secret(data_dir: &Path, bytes: &[u8]) -> Result<(), String> {
+    wrapped_identity::save(data_dir, bytes, &ANDROID_WRAP)
+}
+
+/// Identity file wrapped by a key the operating system keeps (Android
+/// Keystore). The plaintext file of earlier versions is replaced only after
+/// the wrapped copy has been read back and decrypted; if the keystore does not
+/// work on a device, the app keeps working with the plaintext file as before.
+#[cfg(any(target_os = "android", test))]
+mod wrapped_identity {
+    use std::{fs, path::Path};
+
+    const WRAPPED: &str = "identity.v1.enc";
+    const PLAIN: &str = "identity.v1.json";
+
+    pub struct Wrap {
+        pub encrypt: fn(&[u8]) -> Result<Vec<u8>, String>,
+        pub decrypt: fn(&[u8]) -> Result<Vec<u8>, String>,
+    }
+
+    fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let temporary = path.with_extension("tmp");
+        fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
+        fs::rename(&temporary, path).map_err(|error| error.to_string())
+    }
+
+    fn write_wrapped(data_dir: &Path, bytes: &[u8], wrap: &Wrap) -> Result<(), String> {
+        let blob = (wrap.encrypt)(bytes)?;
+        // Never trust a wrapped copy that has not been opened once.
+        if (wrap.decrypt)(&blob)? != bytes {
+            return Err("wrapped identity verification failed".into());
+        }
+        write_replacing(&data_dir.join(WRAPPED), &blob)?;
+        let _ = fs::remove_file(data_dir.join(PLAIN));
+        Ok(())
+    }
+
+    pub fn load(data_dir: &Path, wrap: &Wrap) -> Result<Option<Vec<u8>>, String> {
+        let wrapped = data_dir.join(WRAPPED);
+        let plain = data_dir.join(PLAIN);
+        if wrapped.exists() {
+            let opened = fs::read(&wrapped)
+                .map_err(|error| error.to_string())
+                .and_then(|blob| (wrap.decrypt)(&blob));
+            match opened {
+                Ok(bytes) => {
+                    // Left behind only by a crash between the two steps of a save.
+                    let _ = fs::remove_file(&plain);
+                    return Ok(Some(bytes));
+                }
+                Err(error) if !plain.exists() => {
+                    return Err(format!("identity not decryptable: {error}"));
+                }
+                Err(error) => {
+                    log::warn!("wrapped identity unreadable, using the plain file: {error}")
+                }
+            }
+        }
+        if !plain.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&plain).map_err(|error| error.to_string())?;
+        if let Err(error) = write_wrapped(data_dir, &bytes, wrap) {
+            log::warn!("identity stays unwrapped on this device: {error}");
+        }
+        Ok(Some(bytes))
+    }
+
+    pub fn save(data_dir: &Path, bytes: &[u8], wrap: &Wrap) -> Result<(), String> {
+        match write_wrapped(data_dir, bytes, wrap) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                log::warn!("identity stays unwrapped on this device: {error}");
+                write_replacing(&data_dir.join(PLAIN), bytes)?;
+                // An older wrapped copy would otherwise win at the next load.
+                let _ = fs::remove_file(data_dir.join(WRAPPED));
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn flip(bytes: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(bytes.iter().map(|byte| byte ^ 0x5a).collect())
+        }
+        fn broken(_: &[u8]) -> Result<Vec<u8>, String> {
+            Err("no keystore".into())
+        }
+        const WORKING: Wrap = Wrap {
+            encrypt: flip,
+            decrypt: flip,
+        };
+        const BROKEN: Wrap = Wrap {
+            encrypt: broken,
+            decrypt: broken,
+        };
+        /// Encrypts, but what it writes cannot be opened again.
+        const LOSSY: Wrap = Wrap {
+            encrypt: flip,
+            decrypt: broken,
+        };
+
+        fn dir(name: &str) -> std::path::PathBuf {
+            let dir =
+                std::env::temp_dir().join(format!("msnnext-wrap-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn plain_identity_is_wrapped_on_first_load_and_stays_readable() {
+            let dir = dir("migrate");
+            fs::write(dir.join(PLAIN), b"secret").unwrap();
+            assert_eq!(load(&dir, &WORKING).unwrap().unwrap(), b"secret");
+            assert!(!dir.join(PLAIN).exists());
+            assert_ne!(fs::read(dir.join(WRAPPED)).unwrap(), b"secret");
+            assert_eq!(load(&dir, &WORKING).unwrap().unwrap(), b"secret");
+            save(&dir, b"changed", &WORKING).unwrap();
+            assert_eq!(load(&dir, &WORKING).unwrap().unwrap(), b"changed");
+            fs::remove_dir_all(dir).ok();
+        }
+
+        #[test]
+        fn a_keystore_that_does_not_work_never_costs_the_identity() {
+            for wrap in [&BROKEN, &LOSSY] {
+                let dir = dir("fallback");
+                assert!(load(&dir, wrap).unwrap().is_none());
+                fs::write(dir.join(PLAIN), b"secret").unwrap();
+                assert_eq!(load(&dir, wrap).unwrap().unwrap(), b"secret");
+                assert!(dir.join(PLAIN).exists());
+                assert!(!dir.join(WRAPPED).exists());
+                save(&dir, b"changed", wrap).unwrap();
+                assert_eq!(load(&dir, wrap).unwrap().unwrap(), b"changed");
+                fs::remove_dir_all(dir).ok();
+            }
+        }
+
+        #[test]
+        fn a_keystore_that_stops_working_falls_back_or_reports() {
+            let dir = dir("stops");
+            save(&dir, b"secret", &WORKING).unwrap();
+            // No plain copy left: the error is reported, nothing is recreated.
+            assert!(load(&dir, &BROKEN).is_err());
+            assert!(dir.join(WRAPPED).exists());
+            // A save through a broken keystore must not leave the stale
+            // wrapped copy to win at the next load.
+            save(&dir, b"newer", &BROKEN).unwrap();
+            assert_eq!(load(&dir, &WORKING).unwrap().unwrap(), b"newer");
+            fs::remove_dir_all(dir).ok();
+        }
+    }
 }
 
 fn desktop_identity(data_dir: &Path) -> Result<StoredIdentity, String> {

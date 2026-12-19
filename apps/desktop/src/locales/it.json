@@ -352,6 +352,8 @@
   "settings.network.relayPlaceholder": "Usa il mininodo msnnext",
   "settings.network.hideIp.title": "Nascondi il mio IP ai contatti",
   "settings.network.hideIp.desc": "Tutto passa dal relay e i contatti non vedono il tuo indirizzo IP. È più lento, soprattutto per i file, e non funziona la scoperta in rete locale. Vale dal prossimo avvio dell'app.",
+  "settings.network.background.title": "Resta collegato in background",
+  "settings.network.background.desc": "Tiene l'app collegata quando non è in primo piano, così i messaggi arrivano subito. Android mostra una notifica fissa e il consumo di batteria aumenta. Chiudendo l'app dalle recenti la connessione si ferma.",
   "settings.network.mailbox.title": "Messaggi offline sul relay",
   "settings.network.mailbox.desc": "Se tu o un contatto siete offline, i messaggi di testo aspettano cifrati sul relay per 14 giorni al massimo. Il relay non può leggerli, ma sa chi li lascia e per chi. Spegnendola i messaggi arrivano solo quando siete online insieme. Vale dal prossimo avvio dell'app.",
   "settings.network.relayHint": "Lascia vuoto per usare il mininodo pubblico. Puoi indicarne più di uno separati da virgola: se uno non risponde si usano gli altri. Riconnettiti dopo averlo cambiato.",

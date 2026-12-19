@@ -3741,6 +3741,7 @@ dependencies = [
  "libp2p-identity",
  "log",
  "msnnext",
+ "ndk-context",
  "qrcode",
  "reqwest",
  "rqrr",
