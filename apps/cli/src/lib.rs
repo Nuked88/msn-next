@@ -1,4 +1,5 @@
 mod attachments;
+mod blocking;
 mod bot;
 mod connectivity;
 mod contacts;
@@ -12,7 +13,9 @@ mod images;
 mod invite;
 mod mailbox;
 mod offline;
+mod pull;
 mod root;
+mod search;
 
 use attachments::{
     build_manifest, read_chunk, validate_manifest, CompletedAttachment, Completion, FinalizeJob,
@@ -58,6 +61,7 @@ use msnnext_protocol::{
     PresenceUpdate, ProtocolResponse, RevocationList, TextMessage, Trigger, PROTOCOL_VERSION,
 };
 use root::RootIdentity;
+pub use search::ClientSearchHit;
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -278,6 +282,15 @@ pub enum ClientCommand {
         muted: bool,
         until_ms: Option<u64>,
     },
+    /// Cerca nel testo dei messaggi salvati.
+    SearchMessages {
+        query: String,
+    },
+    /// Blocca o sblocca un contatto senza toglierlo dalla rubrica.
+    SetContactBlocked {
+        peer: PeerId,
+        blocked: bool,
+    },
     /// L'utente ha letto la conversazione (`peer:<id>` o `group:<id>`).
     MarkRead {
         conversation: String,
@@ -381,6 +394,8 @@ impl ClientCommand {
             | Self::RejectAttachment { .. }
             | Self::RequestPendingContactRequests
             | Self::SetNotificationMute { .. }
+            | Self::SetContactBlocked { .. }
+            | Self::SearchMessages { .. }
             | Self::MarkRead { .. }
             | Self::DeleteGroupMessageForEveryone { .. }
             | Self::ImportContactLink { .. }
@@ -783,6 +798,14 @@ pub enum ClientEvent {
         mime: String,
         size: u64,
         group_id: Option<String>,
+    },
+    SearchResults {
+        query: String,
+        hits: Vec<ClientSearchHit>,
+    },
+    /// Contatti bloccati adesso (restano in rubrica).
+    BlockedContacts {
+        peers: Vec<String>,
     },
     ContactRemoved {
         peer_id: String,
@@ -1457,7 +1480,11 @@ async fn run_node(
             contact_devices.bind(peer_id, contact.account_id.clone());
         }
         peer_names.insert(peer_id, name.clone());
-        known_contacts.insert(peer_id);
+        // Un contatto bloccato si vede in rubrica ma non lo si cerca in rete.
+        let blocked = ignored_contacts.contains(&peer_id);
+        if !blocked {
+            known_contacts.insert(peer_id);
+        }
         let _ = events.send(ClientEvent::ContactUpdated {
             contact: ClientContact {
                 peer_id: peer_id.to_string(),
@@ -1472,7 +1499,7 @@ async fn run_node(
             peer_id: peer_id.to_string(),
             messages,
         });
-        if !addresses.is_empty() {
+        if !addresses.is_empty() && !blocked {
             connect_contact(
                 &mut swarm,
                 peer_id,
@@ -1484,6 +1511,7 @@ async fn run_node(
             );
         }
     }
+    blocking::announce(&history, &events);
     send_devices(&known_devices, &online_devices, &events);
     for (peer, device) in &known_devices {
         let addresses = device
@@ -1638,6 +1666,7 @@ async fn run_node(
         device_sync_tick,
         handshake_tick,
         mailbox: mailbox_state,
+        pulls: pull::State::default(),
         mailbox_tick,
         args,
         commands,
@@ -1910,6 +1939,7 @@ struct Node {
     revoked_devices: HashSet<PeerId>,
     handshake_tick: tokio::time::Interval,
     mailbox: offline::State,
+    pulls: pull::State,
     mailbox_tick: tokio::time::Interval,
     args: ClientConfig,
     commands: mpsc::UnboundedReceiver<ClientCommand>,
@@ -2122,6 +2152,9 @@ impl Node {
     }
 
     fn on_vault_job(&mut self, done: VaultJobDone) -> Result<LoopFlow, Box<dyn Error>> {
+        if self.on_pull_finalized(&done)? {
+            return Ok(LoopFlow::Continue);
+        }
         let Node {
             notification_mutes,
             incoming_attachments,
@@ -2311,6 +2344,7 @@ impl Node {
         if std::mem::take(&mut self.announce_account) {
             self.announce_presence();
         }
+        self.drop_ignored_peers();
         let Node {
             local_peer_id,
             account_proof,
@@ -2725,6 +2759,14 @@ impl Node {
                 | ClientCommand::React { .. }
                 | ClientCommand::SetTyping { .. }),
             ) => return self.on_extras_command(command),
+            Some(ClientCommand::SearchMessages { query }) => {
+                let hits = search::search(&self.history, &query)?;
+                let _ = self.events.send(ClientEvent::SearchResults { query, hits });
+                return Ok(LoopFlow::Continue);
+            }
+            Some(ClientCommand::SetContactBlocked { peer, blocked }) => {
+                return self.on_block_command(peer, blocked)
+            }
             Some(ClientCommand::Shutdown) => return Ok(LoopFlow::Stop),
             Some(ClientCommand::RevokeDevice {
                 peer,
@@ -2887,6 +2929,16 @@ impl Node {
         &mut self,
         event: SwarmEvent<BehaviourEvent>,
     ) -> Result<LoopFlow, Box<dyn Error>> {
+        if let SwarmEvent::Behaviour(BehaviourEvent::Devices(
+            request_response::Event::OutboundFailure { request_id, .. },
+        )) = &event
+        {
+            // Una richiesta di allegato a un nostro dispositivo è caduta.
+            if self.pulls.request_failed(request_id) {
+                self.retry_lost_pulls()?;
+                return Ok(LoopFlow::Continue);
+            }
+        }
         let Node {
             ml_dsa_identity,
             contact_identity,
@@ -4915,6 +4967,15 @@ impl Node {
         peer: PeerId,
         message: request_response::Message<SealedDeviceMessage, SealedDeviceMessage>,
     ) -> Result<LoopFlow, Box<dyn Error>> {
+        if let request_response::Message::Response {
+            request_id,
+            response,
+        } = &message
+        {
+            if self.pulls.owns(request_id) {
+                return self.on_pull_response(peer, *request_id, response);
+            }
+        }
         let mut account_changes = Vec::new();
         let flow = self.handle_device_message(peer, message, &mut account_changes);
         // Anche se la gestione si è fermata dopo aver applicato i record:
@@ -4965,6 +5026,7 @@ impl Node {
             pending_device_requests,
             online_devices,
             known_devices,
+            attachment_receiver,
             args,
             events,
             ..
@@ -5379,6 +5441,14 @@ impl Node {
                             };
                             log::info!("relay: consegna a {target} delivered={delivered}");
                             devices::seal(&key, &DeviceResponse::RelayResult { id, delivered })?
+                        }
+                        Ok(DeviceRequest::FetchAttachment { id, index })
+                            if pairing_key.is_none() && known_devices.contains_key(&peer) =>
+                        {
+                            devices::seal(
+                                &key,
+                                &pull::serve(&attachment_receiver.vault(), id, index),
+                            )?
                         }
                         Ok(DeviceRequest::RotateAccount { rotation })
                             if pairing_key.is_none() && known_devices.contains_key(&peer) =>
@@ -7443,6 +7513,12 @@ impl Node {
         &mut self,
         command: ClientCommand,
     ) -> Result<LoopFlow, Box<dyn Error>> {
+        // Un allegato che qui manca si chiede prima a un nostro dispositivo.
+        if let Some((id, retry)) = pull::Retry::of(&command) {
+            if self.pull_if_missing(id, retry) {
+                return Ok(LoopFlow::Continue);
+            }
+        }
         let Node {
             history,
             local_peer_id,
@@ -12048,7 +12124,13 @@ fn refresh_synced_state(
         let Ok(peer) = contact.peer.parse::<PeerId>() else {
             continue;
         };
-        known_contacts.insert(peer);
+        // Bloccato da un altro nostro dispositivo: resta in rubrica, ma
+        // non è più un peer con cui parlare.
+        if ignored_contacts.contains(&peer) {
+            known_contacts.remove(&peer);
+        } else {
+            known_contacts.insert(peer);
+        }
         peer_names.insert(peer, contact.name.clone());
         if !contact.account_id.is_empty() {
             devices.bind(peer, contact.account_id.clone());
@@ -12078,6 +12160,7 @@ fn refresh_synced_state(
     let _ = events.send(ClientEvent::UnreadCounts {
         counts: history.unread_counts()?,
     });
+    blocking::announce(history, events);
     Ok(())
 }
 
@@ -15339,6 +15422,64 @@ mod tests {
         fs::remove_dir_all(root).ok();
     }
 
+    /// Un contatto bloccato resta in rubrica con la cronologia ma non
+    /// raggiunge più chi l'ha bloccato; sbloccato, torna a scrivere.
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(windows, ignore = "il teardown libp2p può bloccare l'harness Windows")]
+    async fn blocked_contact_is_cut_off_until_unblocked() {
+        let root = test_root("blocked");
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let mut alice = TestNode::start(loopback_config("Alice", &root.join("alice"), None)).await;
+                let mut bob = TestNode::start(loopback_config("Bob", &root.join("bob"), None)).await;
+                connect_pair(&mut alice, &mut bob).await;
+                bob.send(ClientCommand::SendText {
+                    peer: alice.peer,
+                    text: "prima".into(),
+                    reply_to: None,
+                });
+                alice.until_text("prima").await;
+
+                let bob_id = bob.peer.to_string();
+                alice.send(ClientCommand::SetContactBlocked {
+                    peer: bob.peer,
+                    blocked: true,
+                });
+                alice
+                    .until(|event| matches!(event, ClientEvent::BlockedContacts { peers } if peers == std::slice::from_ref(&bob_id)))
+                    .await;
+                bob.send(ClientCommand::SendText {
+                    peer: alice.peer,
+                    text: "bloccato".into(),
+                    reply_to: None,
+                });
+                let leaked = tokio::time::timeout(
+                    Duration::from_secs(6),
+                    alice.until_text("bloccato"),
+                )
+                .await;
+                assert!(leaked.is_err(), "un contatto bloccato ha consegnato un messaggio");
+
+                alice.send(ClientCommand::SetContactBlocked {
+                    peer: bob.peer,
+                    blocked: false,
+                });
+                alice
+                    .until(|event| matches!(event, ClientEvent::BlockedContacts { peers } if peers.is_empty()))
+                    .await;
+                // Il messaggio rimasto in coda da Bob arriva dopo lo sblocco.
+                receive_until_within(&mut alice.events, Duration::from_secs(40), |event| {
+                    matches!(event, ClientEvent::Message { message } if message.direction == "in" && message.body == "bloccato")
+                })
+                .await;
+                alice.shutdown().await;
+                bob.shutdown().await;
+            })
+            .await;
+        fs::remove_dir_all(root).ok();
+    }
+
     /// Un testo inviato nasce "in attesa" e diventa consegnato con la
     /// conferma che il destinatario manda già; chi riceve vede l'ora di invio.
     #[tokio::test(flavor = "current_thread")]
@@ -15765,6 +15906,74 @@ mod tests {
                 .await;
                 assert!(again.is_err(), "la richiesta rifiutata è ricomparsa: {again:?}");
                 alice.shutdown().await;
+                bob.shutdown().await;
+            })
+            .await;
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// Un allegato ricevuto su un dispositivo si apre anche dall'altro: il
+    /// file che lì manca viene chiesto al dispositivo che ce l'ha.
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(windows, ignore = "il teardown libp2p può bloccare l'harness Windows")]
+    async fn attachment_is_fetched_from_the_other_own_device() {
+        let root = test_root("pull-file");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("foto.bin");
+        let content = (0..attachments::CHUNK_SIZE * 2 + 77)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        fs::write(&source, &content).unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let mut pc = TestNode::start(device_config("PC", &root.join("pc"))).await;
+                let mut laptop =
+                    TestNode::start(device_config("Laptop", &root.join("laptop"))).await;
+                let mut bob =
+                    TestNode::start(loopback_config("Bob", &root.join("bob"), None)).await;
+                recovery_code(&mut pc).await;
+                link_devices(&mut pc, &mut laptop).await;
+                connect_pair(&mut pc, &mut bob).await;
+
+                bob.send(ClientCommand::SendFile {
+                    peer: pc.peer,
+                    path: source.clone(),
+                });
+                let ClientEvent::IncomingAttachmentOffered { offer_id, .. } = pc
+                    .until(|event| matches!(event, ClientEvent::IncomingAttachmentOffered { .. }))
+                    .await
+                else {
+                    unreachable!()
+                };
+                pc.send(ClientCommand::AcceptAttachment { offer_id });
+                let ClientEvent::AttachmentReceived { id, .. } = pc
+                    .until(|event| matches!(event, ClientEvent::AttachmentReceived { .. }))
+                    .await
+                else {
+                    unreachable!()
+                };
+
+                // Il portatile non ha mai ricevuto il file: lo esporta lo
+                // stesso, prendendolo dal PC.
+                let exported = root.join("esportato.bin");
+                laptop.send(ClientCommand::ExportAttachment {
+                    id: id.clone(),
+                    path: exported.clone(),
+                });
+                laptop
+                    .until(|event| matches!(event, ClientEvent::AttachmentExported { .. }))
+                    .await;
+                assert_eq!(fs::read(&exported).unwrap(), content);
+
+                // Un file che nessun dispositivo ha resta un errore, non un'attesa.
+                laptop.send(ClientCommand::ExportAttachment {
+                    id: "ab".repeat(32),
+                    path: root.join("mai.bin"),
+                });
+                until_error(&mut laptop).await;
+                pc.shutdown().await;
+                laptop.shutdown().await;
                 bob.shutdown().await;
             })
             .await;

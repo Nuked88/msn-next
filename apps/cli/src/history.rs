@@ -117,6 +117,13 @@ pub enum SyncOperation {
     /// Fin dove l'utente ha letto una conversazione (`peer:<id>` o
     /// `group:<id>`): i non letti sopravvivono al riavvio e sono gli stessi
     /// su tutti i dispositivi dell'account.
+    /// Blocco reversibile: la persona resta in rubrica con la sua
+    /// cronologia, ma non può più raggiungerci.
+    SetContactBlocked {
+        peer: String,
+        blocked: bool,
+        changed_at_ms: u64,
+    },
     SetReadMark {
         conversation: String,
         read_at_ms: u64,
@@ -217,6 +224,9 @@ impl History {
             added_at_ms INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS ignored_contacts (
+            peer TEXT PRIMARY KEY
+        );
+        CREATE TABLE IF NOT EXISTS blocked_contacts (
             peer TEXT PRIMARY KEY
         );
         CREATE TABLE IF NOT EXISTS group_chats (
@@ -700,6 +710,48 @@ impl History {
         Ok(entries)
     }
 
+    /// Passa i messaggi di testo, dal più recente, a `visit` finché
+    /// restituisce `true`.
+    pub fn visit_text_events(
+        &self,
+        mut visit: impl FnMut(Entry) -> bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut statement = self.connection.prepare(
+            "SELECT event_id, peer, direction, kind, body, timestamp_ms
+             FROM events
+             WHERE kind = 'text' OR kind LIKE 'group-text:%'
+             ORDER BY id DESC",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let encrypted: Vec<u8> = row.get(4)?;
+            if encrypted.len() < 24 {
+                continue;
+            }
+            let Ok(body) = self
+                .cipher
+                .decrypt(XNonce::from_slice(&encrypted[..24]), &encrypted[24..])
+            else {
+                continue;
+            };
+            let Ok(body) = String::from_utf8(body) else {
+                continue;
+            };
+            let entry = Entry {
+                event_id: row.get(0)?,
+                peer: row.get(1)?,
+                direction: row.get(2)?,
+                kind: row.get(3)?,
+                body,
+                timestamp_ms: row.get(5)?,
+            };
+            if !visit(entry) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub fn save_contact(
         &self,
         peer: &str,
@@ -1092,18 +1144,48 @@ impl History {
         Ok(())
     }
 
+    /// Riammette un peer: toglie sia il rifiuto sia un eventuale blocco.
     pub fn allow_contact(&self, peer: &str) -> Result<(), Box<dyn Error>> {
         self.connection
             .execute("DELETE FROM ignored_contacts WHERE peer = ?1", [peer])?;
+        self.set_contact_blocked(peer, false)?;
         Ok(())
     }
 
+    /// Peer da cui non si accetta nulla: rimossi, rifiutati e bloccati.
     pub fn ignored_contacts(&self) -> Result<Vec<String>, Box<dyn Error>> {
         let mut statement = self
             .connection
-            .prepare("SELECT peer FROM ignored_contacts")?;
+            .prepare("SELECT peer FROM ignored_contacts UNION SELECT peer FROM blocked_contacts")?;
         let rows = statement.query_map([], |row| row.get(0))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Contatti bloccati: restano in rubrica, con la loro cronologia.
+    pub fn blocked_contacts(&self) -> Result<Vec<String>, Box<dyn Error>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT peer FROM blocked_contacts ORDER BY peer")?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Blocca o sblocca un contatto. `false` se era già così.
+    pub fn set_contact_blocked(&self, peer: &str, blocked: bool) -> Result<bool, Box<dyn Error>> {
+        let current: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blocked_contacts WHERE peer = ?1)",
+            [peer],
+            |row| row.get(0),
+        )?;
+        if current == blocked {
+            return Ok(false);
+        }
+        self.commit_local(SyncOperation::SetContactBlocked {
+            peer: peer.to_owned(),
+            blocked,
+            changed_at_ms: now_ms(),
+        })?;
+        Ok(true)
     }
 
     pub fn contacts(&self) -> Result<Vec<ContactEntry>, Box<dyn Error>> {
@@ -1408,7 +1490,9 @@ impl History {
                     | SyncOperation::SetReaction { .. } => {
                         result.conversations_changed = true;
                     }
-                    SyncOperation::UpsertContact { .. } | SyncOperation::DeleteContact { .. } => {
+                    SyncOperation::UpsertContact { .. }
+                    | SyncOperation::DeleteContact { .. }
+                    | SyncOperation::SetContactBlocked { .. } => {
                         result.contacts_changed = true;
                         result.conversations_changed = true;
                     }
@@ -1925,6 +2009,8 @@ impl History {
                     "INSERT OR IGNORE INTO ignored_contacts (peer) VALUES (?1)",
                     [peer],
                 )?;
+                self.connection
+                    .execute("DELETE FROM blocked_contacts WHERE peer = ?1", [peer])?;
                 self.set_version(&format!("conversation:{peer}"), *changed_at_ms, op_id)?;
                 self.redact_sync_log("peer", peer)?;
                 true
@@ -2021,6 +2107,25 @@ impl History {
             }
             | SyncOperation::DeleteEmoticon { key, changed_at_ms } => {
                 self.accept_version(&format!("emoticon:{key}"), *changed_at_ms, op_id)?
+            }
+            SyncOperation::SetContactBlocked {
+                peer,
+                blocked,
+                changed_at_ms,
+            } => {
+                if !self.accept_version(&format!("block:{peer}"), *changed_at_ms, op_id)? {
+                    return Ok(false);
+                }
+                if *blocked {
+                    self.connection.execute(
+                        "INSERT OR IGNORE INTO blocked_contacts (peer) VALUES (?1)",
+                        [peer],
+                    )?;
+                } else {
+                    self.connection
+                        .execute("DELETE FROM blocked_contacts WHERE peer = ?1", [peer])?;
+                }
+                true
             }
             SyncOperation::SetNotificationMute {
                 conversation,
@@ -2248,6 +2353,7 @@ fn replaced_entity(operation: &SyncOperation) -> Option<String> {
         SyncOperation::SetNotificationMute { conversation, .. } => {
             Some(format!("account:mute:{conversation}"))
         }
+        SyncOperation::SetContactBlocked { peer, .. } => Some(format!("account:block:{peer}")),
         SyncOperation::SetReadMark { conversation, .. } => {
             Some(format!("account:read:{conversation}"))
         }
@@ -2325,6 +2431,11 @@ fn versioned_entity(operation: &mut SyncOperation) -> Option<(String, &mut u64)>
             changed_at_ms,
             ..
         } => Some((format!("read:{conversation}"), changed_at_ms)),
+        SyncOperation::SetContactBlocked {
+            peer,
+            changed_at_ms,
+            ..
+        } => Some((format!("block:{peer}"), changed_at_ms)),
         SyncOperation::EditEvent {
             event_id,
             changed_at_ms,

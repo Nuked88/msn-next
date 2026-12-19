@@ -1393,6 +1393,64 @@ fn node_delete_contact(state: State<'_, NodeState>, peer_id: String) -> Result<(
     )
 }
 
+/// Immagine incollata nel campo messaggio: finisce in cache come un file
+/// scelto dall'utente, così segue la stessa strada degli altri allegati.
+const MAX_PASTED_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+
+fn pasted_image_extension(bytes: &[u8]) -> Result<&'static str, String> {
+    if bytes.is_empty() || bytes.len() > MAX_PASTED_IMAGE_BYTES {
+        return Err("pasted image is empty or too large".into());
+    }
+    match infer::get(bytes).map(|kind| kind.mime_type()) {
+        Some("image/png") => Ok("png"),
+        Some("image/jpeg") => Ok("jpg"),
+        Some("image/gif") => Ok("gif"),
+        Some("image/webp") => Ok("webp"),
+        _ => Err("the clipboard does not hold a supported image".into()),
+    }
+}
+
+#[tauri::command(async)]
+fn clipboard_image_save(
+    app: AppHandle,
+    approved: State<'_, ApprovedPaths>,
+    data: String,
+) -> Result<String, String> {
+    if data.len() > MAX_PASTED_IMAGE_BYTES / 3 * 4 + 4 {
+        return Err("pasted image is empty or too large".into());
+    }
+    let bytes = BASE64
+        .decode(data.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let extension = pasted_image_extension(&bytes)?;
+    let path = picked_files::store_pasted(&app, &bytes, extension)?;
+    approved.approve(path.clone());
+    Ok(path)
+}
+
+#[tauri::command(async)]
+fn node_search_messages(state: State<'_, NodeState>, query: String) -> Result<(), String> {
+    if query.chars().count() > 80 {
+        return Err("search text too long".into());
+    }
+    send_command(&state, ClientCommand::SearchMessages { query })
+}
+
+#[tauri::command(async)]
+fn node_set_contact_blocked(
+    state: State<'_, NodeState>,
+    peer_id: String,
+    blocked: bool,
+) -> Result<(), String> {
+    send_command(
+        &state,
+        ClientCommand::SetContactBlocked {
+            peer: parse_peer(&peer_id)?,
+            blocked,
+        },
+    )
+}
+
 #[tauri::command(async)]
 fn node_accept_contact_request(state: State<'_, NodeState>, peer_id: String) -> Result<(), String> {
     send_command(
@@ -2352,6 +2410,9 @@ pub fn run() {
             node_delete_emoticon,
             node_rename_contact,
             node_delete_contact,
+            node_set_contact_blocked,
+            node_search_messages,
+            clipboard_image_save,
             node_accept_contact_request,
             node_reject_contact_request,
             node_request_pending_contact_requests,
@@ -2440,6 +2501,14 @@ fn read_upright_image(path: &std::path::Path) -> image::ImageResult<image::Dynam
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pasted_image_must_be_a_supported_image() {
+        let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0];
+        assert_eq!(super::pasted_image_extension(&png).unwrap(), "png");
+        assert!(super::pasted_image_extension(b"MZ not an image").is_err());
+        assert!(super::pasted_image_extension(&[]).is_err());
+    }
+
     use super::*;
 
     #[test]

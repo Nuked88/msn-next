@@ -47,6 +47,22 @@ fn unique_dir<R: Runtime>(app: &AppHandle<R>, kind: &str) -> Result<PathBuf, Str
     Ok(dir)
 }
 
+/// Salva in cache un'immagine incollata dagli appunti e ne restituisce il
+/// percorso, come per un file scelto dal dialog.
+pub fn store_pasted<R: Runtime>(
+    app: &AppHandle<R>,
+    bytes: &[u8],
+    extension: &str,
+) -> Result<String, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let path = unique_dir(app, PICKED_DIR)?.join(format!("immagine-{stamp}.{extension}"));
+    fs::write(&path, bytes).map_err(|error| error.to_string())?;
+    Ok(path_string(&path))
+}
+
 fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }

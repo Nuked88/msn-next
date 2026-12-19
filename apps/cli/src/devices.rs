@@ -8,7 +8,10 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{collections::HashSet, error::Error, time::Duration};
 
 use crate::{history::SyncRecord, root};
-use msnnext_protocol::{AccountProof, DeviceCert, EmoticonOffer, EmoticonSpan, RevocationList};
+use msnnext_protocol::{
+    AccountProof, AttachmentChunk, AttachmentManifest, DeviceCert, EmoticonOffer, EmoticonSpan,
+    RevocationList,
+};
 
 pub const PAIRING_VALIDITY: Duration = Duration::from_secs(10 * 60);
 pub const MAX_SYNC_RECORDS: usize = 500;
@@ -217,6 +220,9 @@ pub enum DeviceRequest {
     /// riceve lo applica solo se le revoche sono firmate dalla chiave
     /// principale e chi lo manda è ancora un dispositivo valido.
     RotateAccount { rotation: AccountRotation },
+    /// Chiede a un proprio dispositivo un allegato che qui manca: senza
+    /// `index` la descrizione del file, con `index` quel pezzo.
+    FetchAttachment { id: [u8; 32], index: Option<u32> },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -264,6 +270,8 @@ pub enum DeviceResponse {
     RotationRequired {
         rotation: AccountRotation,
     },
+    AttachmentManifest(AttachmentManifest),
+    AttachmentChunk(AttachmentChunk),
 }
 
 pub fn create_pairing_link(

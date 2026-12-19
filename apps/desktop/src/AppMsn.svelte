@@ -77,6 +77,7 @@
     ShieldAlert,
     ShieldCheck,
     ShieldOff,
+    Ban,
     Smile,
     Sparkles,
     Square,
@@ -256,6 +257,8 @@
     | { type: 'messageDelivered'; peerId: string; eventId: string }
     | { type: 'pendingMessages'; eventIds: string[] }
     | { type: 'unreadCounts'; counts: Record<string, number> }
+    | { type: 'blockedContacts'; peers: string[] }
+    | { type: 'searchResults'; query: string; hits: SearchHit[] }
     | { type: 'ready' }
     | { type: 'stopped' }
 
@@ -819,7 +822,8 @@
   // Relay: se il canale diretto col contatto non è pronto ma ho un dispositivo
   // collegato online, posso inviare comunque (verrà inoltrato).
   $: relayAvailable = !activeGroup && Boolean(activeContact) && linkedDevices.some((device) => device.online)
-  $: canSend = groupCanSend && (ready || relayAvailable)
+  $: contactBlocked = !!activeContact && !activeGroup && blockedPeers.includes(activeContact.peerId)
+  $: canSend = !contactBlocked && groupCanSend && (ready || relayAvailable)
   $: totalUnread = contacts.reduce((total, contact) => total + contact.unread, 0)
     + chatGroups.reduce((total, group) => total + group.unread, 0)
   $: void updateTaskbarBadge(totalUnread)
@@ -1567,6 +1571,15 @@
     }
     if (event.type === 'unreadCounts') {
       applyUnreadCounts(event.counts)
+      return
+    }
+    if (event.type === 'searchResults') {
+      // Una risposta arrivata dopo che il testo è cambiato non serve più.
+      if (event.query === searchQuery.trim()) messageHits = event.hits
+      return
+    }
+    if (event.type === 'blockedContacts') {
+      blockedPeers = event.peers
       return
     }
     if (event.type === 'messageDelivered') {
@@ -2454,6 +2467,11 @@
   // Risposta a un messaggio, o modifica di un proprio messaggio: una sola
   // delle due alla volta, e solo nella conversazione aperta.
   let replyTarget: ChatMessage | null = null
+  let blockedPeers: string[] = []
+  type SearchHit = { conversation: string; eventId: string; timestampMs: number; mine: boolean; senderPeerId?: string | null; snippet: string }
+  let messageHits: SearchHit[] = []
+  let searchTimer: ReturnType<typeof setTimeout> | undefined
+  $: scheduleMessageSearch(searchQuery, running)
   let editTarget: ChatMessage | null = null
   let draftBeforeEdit = ''
   const quickReactions = ['👍', '❤️', '😂', '😮', '😢', '🙏']
@@ -2504,6 +2522,58 @@
       author: original.mine ? $t('msg.you') : senderName(original),
       text: original.deleted ? $t('msg.deletedMessage') : original.body.slice(0, 140),
     }
+  }
+
+  // La ricerca nei messaggi parte poco dopo l'ultima lettera digitata.
+  function scheduleMessageSearch(text: string, nodeRunning: boolean) {
+    if (searchTimer) clearTimeout(searchTimer)
+    const query = text.trim()
+    if (query.length < 2 || !nodeRunning) {
+      messageHits = []
+      return
+    }
+    searchTimer = setTimeout(() => {
+      void invoke('node_search_messages', { query }).catch(() => {})
+    }, 250)
+  }
+
+  function hitTitle(hit: SearchHit) {
+    if (hit.conversation.startsWith('group:')) {
+      const group = chatGroups.find((item) => `group:${item.id}` === hit.conversation)
+      const who = hit.mine ? $t('msg.you') : knownName(hit.senderPeerId || '') || $t('helper.participant')
+      return `${group?.name || $t('helper.group')} · ${who}`
+    }
+    const name = contacts.find((item) => item.peerId === hit.conversation)?.name || $t('helper.participant')
+    return hit.mine ? `${name} · ${$t('msg.you')}` : name
+  }
+
+  /** Apre la chat del risultato e scorre fino al messaggio, caricando le
+   *  pagine più vecchie finché serve. */
+  async function openSearchHit(hit: SearchHit) {
+    const key = hit.conversation
+    if (key.startsWith('group:')) {
+      const id = key.slice('group:'.length)
+      if (!chatGroups.some((group) => group.id === id)) return
+      selectGroup(id)
+    } else {
+      if (!contacts.some((contact) => contact.peerId === key)) return
+      selectContact(key)
+    }
+    for (let page = 0; page < 40; page += 1) {
+      await tick()
+      if (conversationKey !== key) return
+      if ((conversations[key] || []).some((message) => message.eventId === hit.eventId)) {
+        await tick()
+        jumpToMessage(hit.eventId)
+        return
+      }
+      if (olderAvailable[key] === false) break
+      await loadOlderMessages()
+      for (let wait = 0; wait < 100 && loadingOlder === key; wait += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 30))
+      }
+    }
+    showToast($t('search.notLoaded'))
   }
 
   function jumpToMessage(eventId: string) {
@@ -2929,6 +2999,38 @@
     }
   }
 
+  // Incolla dagli appunti: un'immagine diventa un allegato, dopo conferma.
+  async function pasteImage(event: ClipboardEvent) {
+    const item = Array.from(event.clipboardData?.items || [])
+      .find((entry) => entry.kind === 'file' && /^image\/(png|jpeg|gif|webp)$/.test(entry.type))
+    const file = item?.getAsFile()
+    if (!file) return
+    event.preventDefault()
+    if (!canSend || (!selectedPeerId && !selectedGroupId)) return
+    if (file.size > 25 * 1024 * 1024) {
+      showToast($t('toast.pastedImageTooLarge'))
+      return
+    }
+    const targetPeer = selectedPeerId
+    const targetGroup = selectedGroupId
+    if (!await askConfirm({
+      title: $t('confirm.pasteImageTitle'),
+      body: $t('confirm.pasteImageBody', { name: activeGroup?.name || activeContact?.name || '', size: Math.max(1, Math.round(file.size / 1024)) }),
+      confirmLabel: $t('confirm.send'),
+    })) return
+    // La chat può essere cambiata mentre la conferma era aperta.
+    if (targetPeer !== selectedPeerId || targetGroup !== selectedGroupId) return
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      let binary = ''
+      for (let index = 0; index < bytes.length; index += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000))
+      }
+      const path = await invoke<string>('clipboard_image_save', { data: btoa(binary) })
+      await sendFiles([path])
+    } catch (error) { showToast(String(error)) }
+  }
+
   async function sendFiles(paths: string[]) {
     if (!canSend || (!selectedPeerId && !selectedGroupId) || !paths.length) return
     const targetPeer = selectedPeerId
@@ -3195,6 +3297,19 @@
       danger: true,
     })) return
     try { await invoke('node_clear_conversation', { peerId: selectedPeerId }) }
+    catch (error) { showToast(String(error)) }
+  }
+
+  async function toggleContactBlocked() {
+    if (!selectedPeerId || !activeContact) return
+    const blocked = !contactBlocked
+    if (blocked && !await askConfirm({
+      title: $t('confirm.blockContactTitle', { name: activeContact.name }),
+      body: $t('confirm.blockContactBody'),
+      confirmLabel: $t('details.blockContact'),
+      danger: true,
+    })) return
+    try { await invoke('node_set_contact_blocked', { peerId: selectedPeerId, blocked }) }
     catch (error) { showToast(String(error)) }
   }
 
@@ -3901,6 +4016,8 @@
         {:else}
           {#if !rosterLoaded}
             <!-- lista in caricamento: niente stato vuoto per un istante -->
+          {:else if messageHits.length}
+            <!-- nessuna chat con quel nome, ma ci sono messaggi: li mostra sotto -->
           {:else if searchQuery.trim() || rosterFilter !== 'all'}
             <div class="empty-contacts compact">
               {#if !searchQuery.trim() && rosterFilter === 'unread'}
@@ -3927,6 +4044,17 @@
             </div>
           {/if}
         {/each}
+        {#if messageHits.length}
+          <h3 class="search-heading">{$t('search.messages')}</h3>
+          {#each messageHits as hit (hit.conversation + hit.eventId)}
+            <button class="contact-row search-hit" onclick={() => openSearchHit(hit)}>
+              <span class="contact-copy">
+                <span class="row-top"><strong>{hitTitle(hit)}</strong><time>{shortTime(hit.timestampMs)}</time></span>
+                <span class="row-bottom"><small>{hit.snippet}</small></span>
+              </span>
+            </button>
+          {/each}
+        {/if}
       </section>
       {:else}
       <section class="contact-list directory" aria-label={$t('nav.contacts')}>
@@ -4034,7 +4162,7 @@
           <span>
             <strong>{activeGroup?.name || activeContact?.name || 'msnnext'}</strong>
             <small>
-              {activeGroup ? (groupLeft ? $t('conv.groupLeft') : $t('conv.groupStatus', { count: activeGroup.members.length, online: groupOnline })) : ready ? $t('conv.statusProtected', { status: $t(`status.${(activeContact && contactStatuses[activeContact.peerId]) || 'online'}`) }) : activeContact?.online ? $t('conv.preparing') : activeContact ? $t('conv.offline') : $t('conv.choose')}
+              {activeGroup ? (groupLeft ? $t('conv.groupLeft') : $t('conv.groupStatus', { count: activeGroup.members.length, online: groupOnline })) : contactBlocked ? $t('conv.blocked') : ready ? $t('conv.statusProtected', { status: $t(`status.${(activeContact && contactStatuses[activeContact.peerId]) || 'online'}`) }) : activeContact?.online ? $t('conv.preparing') : activeContact ? $t('conv.offline') : $t('conv.choose')}
             </small>
           </span>
           </button>
@@ -4265,6 +4393,7 @@
               {/if}
               <section class="detail-section detail-danger">
                 <button onclick={clearConversation}><Trash2 size={16} />{$t('details.clearHistory')}</button>
+                <button onclick={toggleContactBlocked}><Ban size={16} />{contactBlocked ? $t('details.unblockContact') : $t('details.blockContact')}</button>
                 <button class="danger" onclick={deleteContact}><UserRoundX size={16} />{$t('details.removeContact')}</button>
               </section>
             {/if}
@@ -4447,8 +4576,9 @@
               disabled={!canSend}
               enterkeyhint="send"
               aria-label={$t('composer.message')}
-              placeholder={groupLeft ? $t('composer.leftGroup') : !groupCanSend ? $t('composer.cantWrite') : ready ? $t('composer.writeTo', { name: composerName(activeGroup?.name || activeContact?.name || '') }) : relayAvailable ? $t('composer.relayHint') : activeGroup ? $t('composer.noParticipants') : activeContact ? $t('composer.contactUnavailable') : $t('composer.chooseConv')}
+              placeholder={contactBlocked ? $t('composer.blocked') : groupLeft ? $t('composer.leftGroup') : !groupCanSend ? $t('composer.cantWrite') : ready ? $t('composer.writeTo', { name: composerName(activeGroup?.name || activeContact?.name || '') }) : relayAvailable ? $t('composer.relayHint') : activeGroup ? $t('composer.noParticipants') : activeContact ? $t('composer.contactUnavailable') : $t('composer.chooseConv')}
               oninput={syncDraft}
+              onpaste={pasteImage}
               onfocus={() => { if (isMobile && emojiOpen) startEmojiPanelClose() }}
               oncompositionstart={() => composing = true}
               oncompositionend={() => { composing = false; syncDraft() }}

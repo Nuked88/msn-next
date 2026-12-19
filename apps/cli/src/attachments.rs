@@ -406,6 +406,46 @@ impl Vault {
         Ok((file, reference.manifest))
     }
 
+    /// `true` se l'allegato si può aprire da questo dispositivo.
+    pub fn has(&self, id: &[u8; 32]) -> bool {
+        self.target_path_for_id(id).exists()
+            || self.completed_dir(id).join("manifest.cbor").exists()
+            || self
+                .load_reference(id)
+                .is_ok_and(|reference| reference.path.exists())
+    }
+
+    /// Descrizione di un allegato che possiamo passare a un altro nostro
+    /// dispositivo: uno ricevuto nel vault o un nostro invio ancora su disco.
+    pub fn manifest(&self, id: &[u8; 32]) -> Result<AttachmentManifest, Box<dyn Error>> {
+        self.load_manifest(id)
+            .or_else(|_| self.open_reference(id).map(|(_, manifest)| manifest))
+    }
+
+    /// Un pezzo in chiaro dell'allegato, verificato contro il manifest.
+    pub fn chunk(&self, id: &[u8; 32], index: u32) -> Result<AttachmentChunk, Box<dyn Error>> {
+        let Ok(manifest) = self.load_manifest(id) else {
+            let reference = self
+                .load_reference(id)
+                .map_err(|_| "file non trovato nell'archivio")?;
+            return read_chunk(&reference.path, &reference.manifest, index);
+        };
+        let expected = manifest
+            .chunks
+            .get(index as usize)
+            .ok_or("indice chunk non valido")?;
+        let part = self.completed_dir(id).join(format!("{index}.part"));
+        let bytes = self.decrypt(&fs::read(part)?)?;
+        if blake3::hash(&bytes).as_bytes() != expected {
+            return Err("allegato danneggiato".into());
+        }
+        Ok(AttachmentChunk {
+            attachment_id: *id,
+            index,
+            bytes,
+        })
+    }
+
     /// `true` se l'allegato è un file inviato da noi (riferimento al file
     /// originale) e non uno ricevuto nel vault.
     pub fn sent_by_us(&self, id: &[u8; 32]) -> bool {

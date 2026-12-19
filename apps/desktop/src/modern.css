@@ -2000,3 +2000,15 @@
 .typing-dots i:nth-child(3) { animation-delay: .3s; }
 @keyframes typing-dot { 0%, 60%, 100% { opacity: .3; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-2px); } }
 @media (prefers-reduced-motion: reduce) { .typing-dots i { animation: none; } }
+
+/* Risultati della ricerca nei messaggi, sotto le chat trovate. */
+.search-heading {
+  margin: 14px 14px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.contact-row.search-hit { grid-template-columns: minmax(0, 1fr); padding-left: 16px; }
+.contact-row.search-hit small { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
