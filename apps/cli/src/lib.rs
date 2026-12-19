@@ -235,6 +235,10 @@ pub enum ClientCommand {
         peer: PeerId,
         event_id: String,
     },
+    DeleteGroupMessageForEveryone {
+        group_id: String,
+        event_id: String,
+    },
     SetAutoAcceptExtensions {
         extensions: Vec<String>,
     },
@@ -347,6 +351,7 @@ impl ClientCommand {
             | Self::RequestPendingContactRequests
             | Self::SetNotificationMute { .. }
             | Self::MarkRead { .. }
+            | Self::DeleteGroupMessageForEveryone { .. }
             | Self::ImportContactLink { .. }
             | Self::RequestContactLink
             | Self::CreateInvite
@@ -1536,7 +1541,7 @@ async fn run_node(
 
 /// Messaggi in uscita salvati su disco al massimo: oltre, i più recenti
 /// restano solo in memoria.
-const MAX_SAVED_OUTBOX: usize = 500;
+const MAX_SAVED_OUTBOX: usize = 5_000;
 
 /// Solo ciò che l'utente ha scritto (o cancellato per tutti) sopravvive a un
 /// riavvio; trilli, presence e offerte di file no. Ritorna l'id dell'evento.
@@ -1785,6 +1790,7 @@ impl Node {
             attachment_receiver,
             events,
             known_devices,
+            known_contacts,
             ..
         } = self;
         let local_peer_id = *local_peer_id;
@@ -1852,10 +1858,11 @@ impl Node {
                     return Ok(LoopFlow::Continue);
                 };
                 let timestamp_ms = now_ms();
-                let recipients = match group_file_recipients(
+                let (recipients, later) = match group_file_recipients(
                     &group,
                     local_peer_id,
                     known_devices,
+                    known_contacts,
                     sessions,
                     timestamp_ms,
                 ) {
@@ -1894,8 +1901,29 @@ impl Node {
                         report_file_failed(events, &manifest.filename, "canale cifrato non pronto");
                     }
                 }
-                // In cronologia solo se almeno un'offerta è partita.
-                if offered == 0 {
+                // Chi non è raggiungibile adesso riceve l'offerta quando
+                // torna, finché l'app resta aperta.
+                for recipient in &later {
+                    waiting_offers
+                        .entry(*recipient)
+                        .or_default()
+                        .push(PendingOffer {
+                            peer: *recipient,
+                            path: path.clone(),
+                            manifest: manifest.clone(),
+                            retries: 0,
+                            group_id: Some(parsed_id),
+                        });
+                    maybe_start_hybrid_handshake(
+                        swarm,
+                        pending_handshakes,
+                        sessions,
+                        local_peer_id,
+                        *recipient,
+                    );
+                }
+                // In cronologia solo se almeno un'offerta è partita o aspetta.
+                if offered == 0 && later.is_empty() {
                     return Ok(LoopFlow::Continue);
                 }
                 history.record(
@@ -2061,6 +2089,15 @@ impl Node {
         let mark = outbox_mark(&self.outbox, &self.pending_messages);
         if mark == self.saved_outbox {
             return;
+        }
+        // Oltre il limite i messaggi in più non sopravvivono a una chiusura:
+        // l'utente lo deve sapere, una volta, quando il limite viene superato.
+        if mark.0 > MAX_SAVED_OUTBOX && self.saved_outbox.0 <= MAX_SAVED_OUTBOX {
+            let _ = self.events.send(ClientEvent::Error {
+                message: format!(
+                    "troppi messaggi in attesa di consegna (oltre {MAX_SAVED_OUTBOX}): quelli in più andranno persi se chiudi l'app prima che arrivino"
+                ),
+            });
         }
         let entries = outbox_entries(&self.outbox, &self.pending_messages);
         match self.history.replace_outbox(&entries) {
@@ -2522,6 +2559,7 @@ impl Node {
             Some(
                 command @ (ClientCommand::CreateChatGroup { .. }
                 | ClientCommand::ModerateGroup { .. }
+                | ClientCommand::DeleteGroupMessageForEveryone { .. }
                 | ClientCommand::SendGroupText { .. }
                 | ClientCommand::SendGroupFile { .. }
                 | ClientCommand::LoadOlderGroupMessages { .. }
@@ -2846,11 +2884,17 @@ impl Node {
                     decrypt_failures.remove(&peer_id);
                     if !contact_devices.online(contact_devices.canonical(peer_id), peers) {
                         for offer in take_waiting_offers(waiting_offers, contact_devices, peer_id) {
-                            report_file_failed(
-                                events,
-                                &offer.manifest.filename,
-                                "contatto disconnesso",
-                            );
+                            // Un file di gruppo aspetta il ritorno del
+                            // partecipante; uno diretto fallisce subito.
+                            if offer.group_id.is_some() {
+                                waiting_offers.entry(offer.peer).or_default().push(offer);
+                            } else {
+                                report_file_failed(
+                                    events,
+                                    &offer.manifest.filename,
+                                    "contatto disconnesso",
+                                );
+                            }
                         }
                     }
                     nudge_limits.remove(&peer_id);
@@ -4106,6 +4150,14 @@ impl Node {
                                         known_devices,
                                         contact,
                                         message,
+                                    ),
+                                    ChatEvent::DeleteMessage(request) => relay_group_delete(
+                                        &mut courier,
+                                        history,
+                                        known_contacts,
+                                        known_devices,
+                                        contact,
+                                        request,
                                     ),
                                     ChatEvent::GroupLeave(leave) => on_group_leave(
                                         &mut courier,
@@ -6259,7 +6311,11 @@ impl Node {
                                 pending_handshakes,
                                 local_peer_id,
                                 peer,
-                                ChatEvent::DeleteMessage(DeleteRequest { id, group_id: None }),
+                                ChatEvent::DeleteMessage(DeleteRequest {
+                                    id,
+                                    group_id: None,
+                                    origin: None,
+                                }),
                             );
                             if let Err(error) = history.tombstone_event(&event_id, now_ms()) {
                                 let _ = events.send(ClientEvent::Error {
@@ -6766,6 +6822,57 @@ impl Node {
                     &[],
                 )?;
             }
+            ClientCommand::DeleteGroupMessageForEveryone { group_id, event_id } => {
+                let fail = |message: &str| {
+                    let _ = events.send(ClientEvent::Error {
+                        message: message.into(),
+                    });
+                };
+                let (Ok(parsed_id), Some(id)) =
+                    (parse_group_id(&group_id), parse_message_id(&event_id))
+                else {
+                    fail("id messaggio non valido");
+                    return Ok(LoopFlow::Continue);
+                };
+                let Some(group) = history.group_chat(&group_id)? else {
+                    fail("chat di gruppo non trovata");
+                    return Ok(LoopFlow::Continue);
+                };
+                match history.event_meta(&event_id)? {
+                    Some((stored_peer, direction, _))
+                        if stored_peer != group_history_key(&group_id) || direction != "out" =>
+                    {
+                        fail("puoi cancellare per tutti solo i tuoi messaggi");
+                    }
+                    Some((_, _, timestamp_ms))
+                        if now_ms().saturating_sub(timestamp_ms) > DELETE_WINDOW_MS =>
+                    {
+                        fail("tempo scaduto per la cancellazione per tutti");
+                    }
+                    Some(_) => {
+                        // Come i messaggi: in coda per chi è offline; chi non
+                        // è nostro contatto la riceve dal proprietario.
+                        for recipient in
+                            group_recipients(&group, local_peer_id, known_devices, known_contacts)
+                        {
+                            courier.deliver(
+                                recipient,
+                                ChatEvent::DeleteMessage(DeleteRequest {
+                                    id,
+                                    group_id: Some(parsed_id),
+                                    origin: None,
+                                }),
+                            );
+                        }
+                        history.tombstone_event(&event_id, now_ms())?;
+                        let _ = events.send(ClientEvent::MessageDeleted {
+                            peer_id: group_history_key(&group_id),
+                            event_id,
+                        });
+                    }
+                    None => fail("messaggio non trovato"),
+                }
+            }
             ClientCommand::SendGroupText { group_id, text } => {
                 if let Err(message) = check_outgoing_text(&text) {
                     let _ = events.send(ClientEvent::Error { message });
@@ -6900,6 +7007,7 @@ impl Node {
                     &group,
                     local_peer_id,
                     known_devices,
+                    known_contacts,
                     courier.sessions,
                     now_ms(),
                 ) {
@@ -7924,14 +8032,17 @@ fn spawn_finalize(tx: &mpsc::UnboundedSender<VaultJobDone>, peer: PeerId, job: F
     });
 }
 
-/// Membri del gruppo a cui si può mandare un file adesso.
+/// Membri del gruppo a cui mandare un file: quelli pronti adesso (sessione
+/// attiva) e quelli in rubrica ma non raggiungibili, che lo ricevono appena
+/// tornano finché l'app resta aperta.
 fn group_file_recipients(
     group: &GroupChatEntry,
     local_peer_id: PeerId,
     own_devices: &HashMap<PeerId, DeviceEntry>,
+    known_contacts: &HashSet<PeerId>,
     sessions: &HashMap<PeerId, RatchetSession>,
     timestamp_ms: u64,
-) -> Result<Vec<PeerId>, &'static str> {
+) -> Result<(Vec<PeerId>, Vec<PeerId>), &'static str> {
     let Some(me) = group_self(group, local_peer_id, own_devices) else {
         return Err(NOT_IN_GROUP);
     };
@@ -7946,12 +8057,14 @@ fn group_file_recipients(
                 && !active_group_ban(group, member, timestamp_ms)
         })
         .filter_map(|value| value.parse::<PeerId>().ok())
-        .filter(|peer| sessions.contains_key(peer))
+        .filter(|peer| sessions.contains_key(peer) || known_contacts.contains(peer))
         .collect::<Vec<_>>();
     if recipients.is_empty() {
-        return Err("nessun partecipante è online con una sessione protetta");
+        return Err("nel gruppo non c'è nessun altro partecipante raggiungibile");
     }
-    Ok(recipients)
+    Ok(recipients
+        .into_iter()
+        .partition(|peer| sessions.contains_key(peer)))
 }
 
 /// Esito della gestione di un singolo evento del loop principale.
@@ -9795,11 +9908,9 @@ fn receive_event(peer: PeerId, event: &ChatEvent, context: &mut Incoming<'_>) ->
             // Cancellazione "per tutti" in ingresso. Arriva solo sul canale
             // cifrato (il chat in chiaro accetta solo Presence), quindi è
             // autenticata come proveniente da `peer`.
-            if request.group_id.is_some() {
-                return ProtocolResponse::Rejected("cancellazione di gruppo non supportata".into());
+            if let Some(group_id) = request.group_id {
+                return receive_group_delete(peer, request, &group_id, context);
             }
-            const DELETE_WINDOW_MS: u64 = 15 * 60 * 1000;
-            const DELETE_GRACE_MS: u64 = 5 * 60 * 1000;
             let event_id = hex_group_id(&request.id);
             match context.history.event_meta(&event_id) {
                 Ok(Some((stored_peer, direction, timestamp_ms))) => {
@@ -10076,6 +10187,120 @@ fn receive_event(peer: PeerId, event: &ChatEvent, context: &mut Incoming<'_>) ->
 
 /// Confronta l'avatar annunciato da un contatto con quello in cache: se è
 /// diverso lo si chiede, se il contatto l'ha tolto lo si toglie.
+/// Finestra entro cui un messaggio si può cancellare per tutti, e margine
+/// concesso a chi riceve la richiesta (code, orologi).
+const DELETE_WINDOW_MS: u64 = 15 * 60 * 1000;
+const DELETE_GRACE_MS: u64 = 5 * 60 * 1000;
+
+/// Cancellazione per tutti in un gruppo: vale solo per un messaggio scritto
+/// da chi la chiede. Arriva dall'autore, oppure dal proprietario che la
+/// inoltra (`origin`) a chi non è contatto dell'autore.
+fn receive_group_delete(
+    peer: PeerId,
+    request: &DeleteRequest,
+    group_id: &[u8; 16],
+    context: &mut Incoming<'_>,
+) -> ProtocolResponse {
+    let id = hex_group_id(group_id);
+    let group = match context.history.group_chat(&id) {
+        Ok(Some(group)) => group,
+        Ok(None) => return ProtocolResponse::Ack,
+        Err(error) => return ProtocolResponse::Rejected(error.to_string()),
+    };
+    let sender = peer.to_string();
+    let author = match &request.origin {
+        Some(origin) if group.owner_peer == sender => {
+            canonical_member(origin, context.contact_aliases)
+        }
+        Some(_) => return ProtocolResponse::Rejected("inoltro non autorizzato".into()),
+        None => sender,
+    };
+    let event_id = hex_group_id(&request.id);
+    let (stored_peer, direction, timestamp_ms) = match context.history.event_meta(&event_id) {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return ProtocolResponse::Ack,
+        Err(error) => return ProtocolResponse::Rejected(error.to_string()),
+    };
+    let kind = match context.history.event_kind(&event_id) {
+        Ok(kind) => kind.unwrap_or_default(),
+        Err(error) => return ProtocolResponse::Rejected(error.to_string()),
+    };
+    if kind == "deleted" {
+        return ProtocolResponse::Ack;
+    }
+    if stored_peer != group_history_key(&id)
+        || direction != "in"
+        || kind != format!("group-text:{author}")
+    {
+        return ProtocolResponse::Rejected("cancellazione non autorizzata".into());
+    }
+    if now_ms().saturating_sub(timestamp_ms) > DELETE_WINDOW_MS + DELETE_GRACE_MS {
+        return ProtocolResponse::Rejected("finestra di cancellazione scaduta".into());
+    }
+    if let Err(error) = context.history.tombstone_event(&event_id, now_ms()) {
+        return ProtocolResponse::Rejected(error.to_string());
+    }
+    let _ = context.events.send(ClientEvent::MessageDeleted {
+        peer_id: group_history_key(&id),
+        event_id,
+    });
+    ProtocolResponse::Ack
+}
+
+/// Il proprietario inoltra la cancellazione agli altri partecipanti, come fa
+/// con i messaggi: non tutti sono contatti dell'autore.
+fn relay_group_delete(
+    courier: &mut Courier<'_>,
+    history: &History,
+    known_contacts: &HashSet<PeerId>,
+    own_devices: &HashMap<PeerId, DeviceEntry>,
+    origin: PeerId,
+    request: &DeleteRequest,
+) {
+    let (Some(group_id), None) = (request.group_id, &request.origin) else {
+        return;
+    };
+    let local_peer_id = courier.local_peer_id;
+    let Ok(Some(group)) = history.group_chat(&hex_group_id(&group_id)) else {
+        return;
+    };
+    if group_self(&group, local_peer_id, own_devices).as_deref() != Some(group.owner_peer.as_str())
+    {
+        return;
+    }
+    let origin_id = origin.to_string();
+    for peer in group_recipients(&group, local_peer_id, own_devices, known_contacts)
+        .into_iter()
+        .filter(|peer| *peer != origin)
+    {
+        courier.deliver(
+            peer,
+            ChatEvent::DeleteMessage(DeleteRequest {
+                id: request.id,
+                group_id: Some(group_id),
+                origin: Some(origin_id.clone()),
+            }),
+        );
+    }
+}
+
+/// I partecipanti di un gruppo a cui questo dispositivo può scrivere
+/// direttamente: tutti tranne i propri dispositivi e chi non è in rubrica.
+fn group_recipients(
+    group: &GroupChatEntry,
+    local_peer_id: PeerId,
+    own_devices: &HashMap<PeerId, DeviceEntry>,
+    known_contacts: &HashSet<PeerId>,
+) -> Vec<PeerId> {
+    group
+        .members
+        .iter()
+        .filter(|member| !is_own_member(member, local_peer_id, own_devices))
+        .filter_map(|member| member.parse::<PeerId>().ok())
+        .filter(|peer| known_contacts.contains(peer))
+        .collect()
+}
+
 fn note_announced_avatar(peer: PeerId, announced: Option<[u8; 32]>, context: &mut Incoming<'_>) {
     let key = peer.to_string();
     match announced {
@@ -13702,6 +13927,31 @@ mod tests {
                 let relayed = until_group_text(&mut carla, "ciao a tutti").await;
                 assert_eq!(relayed.sender_peer_id, bob.peer.to_string());
 
+                // Bob cancella per tutti: vale anche per Carla, via Alice.
+                let deleted_id = relayed.event_id.clone().unwrap();
+                bob.send(ClientCommand::DeleteGroupMessageForEveryone {
+                    group_id: group_id.clone(),
+                    event_id: deleted_id.clone(),
+                });
+                for node in [&mut alice, &mut carla] {
+                    node.until(|event| {
+                        matches!(event, ClientEvent::MessageDeleted { event_id, .. } if *event_id == deleted_id)
+                    })
+                    .await;
+                }
+                // Carla non può cancellare un messaggio di Bob spacciandosi
+                // per lui: Alice (proprietaria) rifiuta.
+                bob.send(ClientCommand::SendGroupText {
+                    group_id: group_id.clone(),
+                    text: "questo resta".into(),
+                });
+                let kept = until_group_text(&mut carla, "questo resta").await;
+                carla.send(ClientCommand::DeleteGroupMessageForEveryone {
+                    group_id: group_id.clone(),
+                    event_id: kept.event_id.clone().unwrap(),
+                });
+                until_error(&mut carla).await;
+
                 // Carla offline: il messaggio la aspetta nella coda di Alice.
                 let carla_peer = carla.peer;
                 carla.shutdown().await;
@@ -13720,12 +13970,28 @@ mod tests {
                     text: "mentre eri via".into(),
                 });
                 until_group_text(&mut alice, "mentre eri via").await;
+                // Anche un file di gruppo aspetta chi è offline.
+                let shared = root.join("menu.txt");
+                fs::write(&shared, b"margherita").unwrap();
+                alice.send(ClientCommand::SendGroupFile {
+                    group_id: group_id.clone(),
+                    path: shared,
+                });
+                let is_group_file = |event: &ClientEvent| {
+                    matches!(
+                        event,
+                        ClientEvent::IncomingAttachmentOffered { filename, group_id, .. }
+                            if filename == "menu.txt" && group_id.is_some()
+                    )
+                };
+                bob.until(is_group_file).await;
                 let mut carla = TestNode::restart(|| {
                     loopback_config("Carla", &carla_dir, Some(carla_listen.clone()))
                 })
                 .await;
                 assert_eq!(carla.peer, carla_peer);
                 until_group_text(&mut carla, "mentre eri via").await;
+                carla.until(is_group_file).await;
 
                 alice.send(ClientCommand::UpdateGroup {
                     group_id: group_id.clone(),

@@ -1305,6 +1305,18 @@ fn node_update_group(
 }
 
 #[tauri::command(async)]
+fn node_delete_group_message_for_everyone(
+    state: State<'_, NodeState>,
+    group_id: String,
+    event_id: String,
+) -> Result<(), String> {
+    send_command(
+        &state,
+        ClientCommand::DeleteGroupMessageForEveryone { group_id, event_id },
+    )
+}
+
+#[tauri::command(async)]
 fn node_leave_group(state: State<'_, NodeState>, group_id: String) -> Result<(), String> {
     send_command(&state, ClientCommand::LeaveGroup { group_id })
 }
@@ -2089,6 +2101,7 @@ pub fn run() {
             node_moderate_group,
             node_update_group,
             node_leave_group,
+            node_delete_group_message_for_everyone,
             node_send_group_text,
             node_send_group_file,
             node_clear_group_conversation,

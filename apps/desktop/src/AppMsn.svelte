@@ -3512,10 +3512,12 @@
 
   async function deleteMessageForEveryone(message: ChatMessage) {
     closeMessageMenu()
-    if (!message.eventId || !selectedPeerId) return
+    if (!message.eventId || !(selectedPeerId || selectedGroupId)) return
     markMessageDeleted(message.eventId)
-    try { await invoke('node_delete_message_for_everyone', { peerId: selectedPeerId, eventId: message.eventId }) }
-    catch (error) { showToast(String(error)) }
+    try {
+      if (selectedGroupId) await invoke('node_delete_group_message_for_everyone', { groupId: selectedGroupId, eventId: message.eventId })
+      else await invoke('node_delete_message_for_everyone', { peerId: selectedPeerId, eventId: message.eventId })
+    } catch (error) { showToast(String(error)) }
   }
 
   async function setPresenceStatus(status: string) {

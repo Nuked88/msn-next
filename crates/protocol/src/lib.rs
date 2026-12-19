@@ -86,6 +86,11 @@ pub struct DeleteRequest {
     /// `Some` se il messaggio appartiene a una chat di gruppo.
     #[serde(default)]
     pub group_id: Option<[u8; 16]>,
+    /// Solo nei gruppi, quando è il proprietario a inoltrare la richiesta a
+    /// chi non è contatto dell'autore: il peer id di chi ha scritto (e
+    /// cancellato) il messaggio. Accettato solo dal proprietario.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

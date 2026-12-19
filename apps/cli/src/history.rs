@@ -385,6 +385,18 @@ impl History {
 
     /// Metadati di un messaggio per validare una cancellazione in ingresso:
     /// `(peer, direction, timestamp_ms)`.
+    /// Il tipo registrato per un evento (per i gruppi contiene l'autore).
+    pub fn event_kind(&self, event_id: &str) -> Result<Option<String>, Box<dyn Error>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT kind FROM events WHERE event_id = ?1",
+                [event_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn event_meta(&self, event_id: &str) -> Result<Option<EventMeta>, Box<dyn Error>> {
         Ok(self
             .connection
