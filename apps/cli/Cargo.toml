@@ -25,7 +25,7 @@ serde_json = "1"
 spake2 = "0.4"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread"] }
 qrcode = { version = "0.14.1", default-features = false }
-aws-lc-rs = { version = "=1.17.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm", "unstable"] }
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm", "unstable"] }
 zeroize = { version = "1.9.0", features = ["zeroize_derive"] }
 
 # history.db è cifrato per intero con SQLCipher. Su Apple usa CommonCrypto;
