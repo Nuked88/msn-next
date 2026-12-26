@@ -580,6 +580,50 @@
   $: activeGroup = chatGroups.find((group) => group.id === selectedGroupId)
   $: conversationKey = selectedGroupId ? `group:${selectedGroupId}` : selectedPeerId
   $: messages = conversationKey ? conversations[conversationKey] || [] : []
+  // Nel DOM solo gli ultimi messaggi: con migliaia di messaggi caricati la
+  // chat diventava lenta ad aprirsi e a ogni messaggio in arrivo. I più
+  // vecchi, già in memoria, si mostrano con "Carica messaggi precedenti".
+  const RENDER_WINDOW = 150
+  const RENDER_STEP = 100
+  let shownCounts: Record<string, number> = {}
+  let windowKey = ''
+  let windowLength = 0
+  let windowLastId = ''
+  // Prima delle righe sotto: può cambiare shownCounts, che leggono.
+  $: followMessageWindow(conversationKey, messages)
+  $: shownCount = shownCounts[conversationKey] ?? RENDER_WINDOW
+  $: hiddenOlder = Math.max(0, messages.length - shownCount)
+  $: shownMessages = hiddenOlder ? messages.slice(hiddenOlder) : messages
+
+  function followMessageWindow(key: string, list: ChatMessage[]) {
+    const lastId = list.at(-1)?.id || ''
+    if (key !== windowKey) {
+      // Cambiando chat si riparte dalla finestra corta.
+      if (windowKey && shownCounts[windowKey] !== undefined) {
+        const { [windowKey]: _left, ...rest } = shownCounts
+        shownCounts = rest
+      }
+    } else if (!messagesPinned && list.length > windowLength && lastId !== windowLastId) {
+      // Arrivano messaggi mentre si legge più in alto: si allarga la
+      // finestra invece di togliere quelli in cima (lo scorrimento salterebbe).
+      shownCounts = { ...shownCounts, [key]: (shownCounts[key] ?? RENDER_WINDOW) + list.length - windowLength }
+    }
+    windowKey = key
+    windowLength = list.length
+    windowLastId = lastId
+  }
+
+  /** Allarga la finestra di `extra` messaggi restando sullo stesso punto. */
+  function showMoreMessages(key: string, extra: number) {
+    const previousHeight = messageList?.scrollHeight ?? 0
+    messagesPinned = false
+    shownCounts = { ...shownCounts, [key]: (shownCounts[key] ?? RENDER_WINDOW) + extra }
+    if (key === conversationKey) {
+      void tick().then(() => {
+        if (messageList) messageList.scrollTop += messageList.scrollHeight - previousHeight
+      })
+    }
+  }
   // Solo queste sezioni hanno campi che si salvano con "Salva modifiche";
   // le altre si applicano subito.
   $: settingsNeedSave = settingsSection === 'profile' || settingsSection === 'appearance' || settingsSection === 'network'
@@ -2419,7 +2463,7 @@
       if (conversationKey !== key) return
       if ((conversations[key] || []).some((message) => message.eventId === hit.eventId)) {
         await tick()
-        jumpToMessage(hit.eventId)
+        await jumpToMessage(hit.eventId)
         return
       }
       if (olderAvailable[key] === false) break
@@ -2431,8 +2475,18 @@
     showToast($t('search.notLoaded'))
   }
 
-  function jumpToMessage(eventId: string) {
-    const target = document.querySelector(`[data-event-id="${CSS.escape(eventId)}"]`)
+  async function jumpToMessage(eventId: string) {
+    const selector = `[data-event-id="${CSS.escape(eventId)}"]`
+    if (!document.querySelector(selector)) {
+      // Messaggio in memoria ma fuori dalla finestra mostrata: la allarga.
+      const index = messages.findIndex((message) => message.eventId === eventId)
+      if (index < 0 || index >= hiddenOlder) return
+      // Altrimenti chi segue il fondo riporterebbe giù la lista appena cresce.
+      messagesPinned = false
+      shownCounts = { ...shownCounts, [conversationKey]: messages.length - index + 20 }
+      await tick()
+    }
+    const target = document.querySelector(selector)
     if (!target) return
     target.scrollIntoView({ block: 'center', behavior: 'smooth' })
     target.classList.add('jump-highlight')
@@ -2684,6 +2738,10 @@
 
   async function loadOlderMessages() {
     const key = conversationKey
+    if (hiddenOlder > 0) {
+      showMoreMessages(key, Math.min(RENDER_STEP, hiddenOlder))
+      return
+    }
     const before = messages.find((message) => message.eventId)?.eventId
     if (!key || !before || loadingOlder) {
       olderAvailable = { ...olderAvailable, [key]: false }
@@ -2708,6 +2766,8 @@
 
   function prependOlder(key: string, older: ChatMessage[], hasMore: boolean) {
     const previousHeight = messageList?.scrollHeight ?? 0
+    // I messaggi appena chiesti si vedono subito.
+    if (key === conversationKey) shownCounts = { ...shownCounts, [key]: shownCount + older.length }
     conversations = {
       ...conversations,
       [key]: prependOlderMessages(conversations[key] || [], older),
@@ -4074,13 +4134,13 @@
               <p>{activeGroup ? (ready ? $t('convEmpty.groupReady') : $t('convEmpty.groupWait')) : ready ? $t('convEmpty.ready') : $t('convEmpty.offline')}</p>
             </div>
           {:else}
-            {#if olderAvailable[conversationKey]}
+            {#if hiddenOlder > 0 || olderAvailable[conversationKey]}
               <button class="load-older" disabled={loadingOlder === conversationKey} onclick={loadOlderMessages}>{$t('msg.loadOlder')}</button>
             {:else}
               <div class="session-start"><span>{$t('msg.sessionStart')}</span></div>
             {/if}
-            {#each messages as message, index (message.id)}
-              {@const prev = messages[index - 1]}
+            {#each shownMessages as message, index (message.id)}
+              {@const prev = index ? shownMessages[index - 1] : messages[hiddenOlder - 1]}
               {#if message.timestampMs && (!prev || !sameDay(prev.timestampMs, message.timestampMs))}
                 <div class="day-separator"><span>{dayLabel(message.timestampMs)}</span></div>
               {/if}
@@ -4094,7 +4154,7 @@
                 </div>
               {:else}
                 {@const sameSender = !!prev && prev.kind !== 'nudge' && prev.kind !== 'notice' && prev.mine === message.mine && (prev.senderPeerId || '') === (message.senderPeerId || '') && sameDay(prev.timestampMs, message.timestampMs)}
-                {@const next = messages[index + 1]}
+                {@const next = shownMessages[index + 1]}
                 {@const lastOfRun = !next || next.kind === 'nudge' || next.kind === 'notice' || next.mine !== message.mine || (next.senderPeerId || '') !== (message.senderPeerId || '') || !sameDay(next.timestampMs, message.timestampMs)}
                 <article class:mine={message.mine} class:file-message={message.kind === 'file'} class:deleted={message.deleted} class:continued={sameSender} class:last-of-run={lastOfRun} class:mentioned={!!activeGroup && !message.mine && !message.deleted && message.kind !== 'file' && mentionsMe(message.body)} class:fresh={isFresh(message)} class="message-line" data-event-id={message.eventId} oncontextmenu={(event) => openMessageMenu(event, message)}>
                   {#if activeGroup && !message.mine && !sameSender}<strong class="message-sender" style={hue(message.senderPeerId)}>{senderName(message)}</strong>{/if}
@@ -4102,7 +4162,7 @@
                     {#if message.reply && !message.deleted}
                       {@const quote = quoted(message.reply, messages)}
                       {@const quotedId = message.reply.eventId}
-                      <button type="button" class="reply-quote" onclick={() => jumpToMessage(quotedId)}>
+                      <button type="button" class="reply-quote" onclick={() => void jumpToMessage(quotedId)}>
                         {#if quote.author}<strong>{quote.author}</strong>{/if}
                         <span>{quote.text || $t('msg.quotedMessage')}</span>
                       </button>
@@ -4420,7 +4480,7 @@
           {@const target = editTarget || replyTarget}
           <div class="compose-context">
             {#if editTarget}<Pencil size={15} />{:else}<Reply size={15} />{/if}
-            <p><strong>{editTarget ? $t('composer.editing') : $t('composer.replyingTo', { name: target?.mine ? $t('msg.you') : target ? senderName(target) : '' })}</strong><span>{markdownToPlain(target?.body || '').slice(0, 140)}</span></p>
+            <p><strong>{editTarget ? $t('composer.editing') : $t('composer.replyingTo', { name: target?.mine ? $t('msg.you') : target ? composerName(senderName(target)) : '' })}</strong><span>{markdownToPlain(target?.body || '').slice(0, 140)}</span></p>
             <button type="button" aria-label={$t('composer.cancel')} title={$t('composer.cancel')} onclick={cancelCompose}><X size={15} /></button>
           </div>
         {/if}
