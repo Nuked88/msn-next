@@ -28,6 +28,7 @@
   import { check, type Update } from '@tauri-apps/plugin-updater'
   import QRCode from 'qrcode'
   import { sounds } from './lib/sounds'
+  import { STANDARD_EMOJI_GROUPS } from './lib/standardEmoji'
   import { setNativeBackdrop } from './lib/nativeInsets'
   import AppLock from './lib/AppLock.svelte'
   import LockWindowBar from './lib/LockWindowBar.svelte'
@@ -125,6 +126,10 @@
   const MAX_TEXT_BYTES = 16_384
 
   const emoticons = BUILTIN_EMOTICONS
+  // Le bandiere su Windows non hanno glifo (Segoe UI Emoji mostra due lettere).
+  const standardEmojiGroups = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)
+    ? STANDARD_EMOJI_GROUPS.filter((group) => group.key !== 'flags')
+    : STANDARD_EMOJI_GROUPS
 
   const appWindow = isTauri() ? getCurrentWindow() : null
   const isMobile = typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
@@ -2712,7 +2717,9 @@
   $: recentEmoticons = recentEmoticonKeys
     .map((key) => key.startsWith('c:')
       ? customEmoticons.find((item) => item.assetId === key.slice(2))
-      : BUILTIN_EMOTICONS.find((item) => item.shortcut === key.slice(2)))
+      : key.startsWith('u:')
+        ? { glyph: key.slice(2), shortcut: '', label: key.slice(2) }
+        : BUILTIN_EMOTICONS.find((item) => item.shortcut === key.slice(2)))
     .filter((item): item is Emoticon | ClientEmoticon => !!item)
   function insertAnyEmoticon(item: Emoticon | ClientEmoticon) {
     if ('glyph' in item) insertEmoticon(item)
@@ -2723,7 +2730,38 @@
     if (!canSend) return
     // Carattere emoji vero, senza spazi intorno: si cancella con un tocco.
     insertAtDraftCaret(item.glyph)
-    rememberEmoticon(`b:${item.shortcut}`)
+    rememberEmoticon(item.shortcut ? `b:${item.shortcut}` : `u:${item.glyph}`)
+  }
+
+  // Emoji Unicode standard: un solo handler per griglia invece di uno per
+  // bottone (sono quasi duemila).
+  function insertStandardEmoji(event: MouseEvent) {
+    const glyph = (event.target as HTMLElement).closest<HTMLElement>('[data-emoji]')?.dataset.emoji
+    if (glyph) insertEmoticon({ glyph, shortcut: '', label: glyph })
+  }
+
+  let emojiPickerEl: HTMLDivElement | undefined
+  let emojiSection = 'msn'
+  function emojiSectionTop(key: string) {
+    const section = emojiPickerEl?.querySelector<HTMLElement>(`[data-emoji-section="${key}"]`)
+    const header = emojiPickerEl?.querySelector<HTMLElement>(':scope > header')
+    if (!section || !emojiPickerEl) return 0
+    // Non offsetTop: su mobile il pannello non è posizionato e offsetTop
+    // sarebbe relativo a un antenato.
+    const offset = section.getBoundingClientRect().top - emojiPickerEl.getBoundingClientRect().top
+    return emojiPickerEl.scrollTop + offset - (header?.offsetHeight ?? 0)
+  }
+  function showEmojiSection(key: string) {
+    if (!emojiPickerEl) return
+    emojiPickerEl.scrollTop = emojiSectionTop(key)
+    emojiSection = key
+  }
+  function trackEmojiSection() {
+    if (!emojiPickerEl) return
+    const top = emojiPickerEl.scrollTop + 2
+    let current = 'msn'
+    for (const group of standardEmojiGroups) if (emojiSectionTop(group.key) <= top) current = group.key
+    emojiSection = current
   }
 
   function insertCustomEmoticon(item: ClientEmoticon) {
@@ -4406,20 +4444,26 @@
         {/if}
         {#if emojiOpen}
           <!-- svelte-ignore a11y_no_static_element_interactions -- blocca solo il furto del fuoco al campo -->
-          <div class="emoji-picker" class:emoji-panel={isMobile} onmousedown={(event) => { if ((event.target as HTMLElement).closest('.emoji-grid, .emoji-panel-keys')) event.preventDefault() }}>
+          <div class="emoji-picker" class:emoji-panel={isMobile} bind:this={emojiPickerEl} onscroll={trackEmojiSection} onmousedown={(event) => { if ((event.target as HTMLElement).closest('.emoji-grid, .emoji-panel-keys, .emoji-tabs')) event.preventDefault() }}>
             <header>
-              <span><strong>{$t('emoji.title')}</strong><small>{$t('emoji.subtitle')}</small></span>
+              <span><strong>{$t('emoji.title')}</strong></span>
               <span class="emoji-header-actions">
                 <button class="create-emoticon-button" onclick={chooseEmoticonFile}><Plus size={14} /> {$t('emoji.create')}</button>
                 <button aria-label={$t('emoji.close')} onclick={() => emojiOpen = false}><X size={15} /></button>
               </span>
+              <nav class="emoji-tabs" aria-label={$t('emoji.categories')}>
+                <button class:active={emojiSection === 'msn'} title={$t('emoji.group.msn')} aria-label={$t('emoji.group.msn')} onclick={() => showEmojiSection('msn')}>⭐</button>
+                {#each standardEmojiGroups as group (group.key)}
+                  <button class:active={emojiSection === group.key} title={$t(`emoji.group.${group.key}`)} aria-label={$t(`emoji.group.${group.key}`)} onclick={() => showEmojiSection(group.key)}>{group.icon}</button>
+                {/each}
+              </nav>
             </header>
             {#if recentEmoticons.length}
               <small class="emoji-section-label">{$t('emoji.recent')}</small>
               <div class="emoji-grid recent-emoji-grid">
-                {#each recentEmoticons as item ('glyph' in item ? `b:${item.shortcut}` : `c:${item.assetId}`)}
+                {#each recentEmoticons as item ('glyph' in item ? `b:${item.shortcut || item.glyph}` : `c:${item.assetId}`)}
                   {#if 'glyph' in item}
-                    <button aria-label={$t('emoji.insert', { name: item.label })} title={`${item.label} · ${item.shortcut}`} onclick={() => insertAnyEmoticon(item)}><span>{item.glyph}</span><small>{item.shortcut}</small></button>
+                    <button aria-label={$t('emoji.insert', { name: item.label })} title={item.shortcut ? `${item.label} · ${item.shortcut}` : item.label} onclick={() => insertAnyEmoticon(item)}><span>{item.glyph}</span>{#if item.shortcut}<small>{item.shortcut}</small>{/if}</button>
                   {:else}
                     <button aria-label={$t('emoji.insert', { name: item.name })} title={`${item.name} · ${item.trigger}`} onclick={() => insertAnyEmoticon(item)}><img src={item.dataUrl} alt="" /><small>{item.trigger}</small></button>
                   {/if}
@@ -4448,14 +4492,20 @@
               </div>
             {/if}
             <small class="emoji-section-label">{$t('emoji.classic')}</small>
-            <div class="emoji-grid">
+            <div class="emoji-grid classic-emoji-grid">
               {#each emoticons as item}
                 <button aria-label={$t('emoji.insert', { name: item.label })} title={`${item.label} · ${item.shortcut}`} onclick={() => insertEmoticon(item)}>
                   <span>{item.glyph}</span><small>{item.shortcut}</small>
                 </button>
               {/each}
             </div>
-            <p>{$t('emoji.hint')}</p>
+            {#each standardEmojiGroups as group (group.key)}
+              <small class="emoji-section-label" data-emoji-section={group.key}>{$t(`emoji.group.${group.key}`)}</small>
+              <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -- i bottoni dentro gestiscono già la tastiera -->
+              <div class="emoji-grid standard-emoji-grid" onclick={insertStandardEmoji}>
+                {#each group.emojis as glyph}<button data-emoji={glyph}>{glyph}</button>{/each}
+              </div>
+            {/each}
             {#if isMobile}
               <!-- Come su WhatsApp: si cancella senza riaprire la tastiera. -->
               <div class="emoji-panel-keys">
