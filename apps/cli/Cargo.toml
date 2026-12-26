@@ -9,7 +9,7 @@ name = "msnnext_core"
 
 [dependencies]
 blake3 = "1"
-base64 = "0.22"
+base64 = "0.23"
 chacha20poly1305 = "0.10"
 cbor4ii = { version = "0.3", features = ["serde1", "use_std"] }
 futures = "0.3"
