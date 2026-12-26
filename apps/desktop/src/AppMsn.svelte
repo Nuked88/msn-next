@@ -11,6 +11,7 @@
     type PreparedMessage,
     type MessagePart as MessagePartOf,
   } from './lib/messages'
+  import { clockTime, dateFormat, sameLocalDay } from './lib/time'
   import { looksLikeMarkdown, markdownToPlain, parseMarkdown, type Block, type Inline } from './lib/markdown'
   import { version as packageVersion } from '../package.json'
   import { invoke, isTauri } from '@tauri-apps/api/core'
@@ -1817,10 +1818,7 @@
       reply: message.reply || undefined,
       reactions: message.reactions || [],
       edited: !!message.edited,
-      time: new Intl.DateTimeFormat('it', {
-        hour: '2-digit',
-        minute: '2-digit',
-      }).format(new Date(message.timestampMs)),
+      time: clockTime(message.timestampMs),
     }
   }
 
@@ -1839,10 +1837,7 @@
       reply: message.reply || undefined,
       reactions: message.reactions || [],
       edited: !!message.edited,
-      time: new Intl.DateTimeFormat('it', {
-        hour: '2-digit',
-        minute: '2-digit',
-      }).format(new Date(message.timestampMs)),
+      time: clockTime(message.timestampMs),
     }
   }
 
@@ -2164,10 +2159,10 @@
     const now = new Date()
     const day = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
     const diff = Math.round((day(now) - day(date)) / 86400000)
-    if (diff === 0) return date.toLocaleTimeString($locale, { hour: '2-digit', minute: '2-digit' })
+    if (diff === 0) return dateFormat($locale, { hour: '2-digit', minute: '2-digit' }).format(date)
     if (diff === 1) return $t('time.yesterday')
-    if (diff < 7) return date.toLocaleDateString($locale, { weekday: 'short' })
-    return date.toLocaleDateString($locale, { day: '2-digit', month: '2-digit' })
+    if (diff < 7) return dateFormat($locale, { weekday: 'short' }).format(date)
+    return dateFormat($locale, { day: '2-digit', month: '2-digit' }).format(date)
   }
 
   function dayLabel(ms: number): string {
@@ -2177,12 +2172,12 @@
     const diff = Math.round((day(now) - day(date)) / 86400000)
     if (diff === 0) return $t('time.today')
     if (diff === 1) return $t('time.yesterday')
-    return date.toLocaleDateString($locale, { weekday: 'long', day: 'numeric', month: 'long', year: date.getFullYear() === now.getFullYear() ? undefined : 'numeric' })
+    return dateFormat($locale, { weekday: 'long', day: 'numeric', month: 'long', year: date.getFullYear() === now.getFullYear() ? undefined : 'numeric' }).format(date)
   }
 
   function sameDay(a?: number, b?: number) {
     if (!a || !b) return true
-    return new Date(a).toDateString() === new Date(b).toDateString()
+    return sameLocalDay(a, b)
   }
 
   function contactSubtitle(contact: Contact) {
@@ -2915,7 +2910,7 @@
     contextPeerId = contact.peerId
     contextGroupId = ''
     contextX = Math.min(event.clientX, window.innerWidth - 230)
-    contextY = Math.min(event.clientY, window.innerHeight - 285)
+    contextY = Math.min(event.clientY, window.innerHeight - 320)
   }
 
   function showGroupMenu(event: MouseEvent, group: GroupChat) {
@@ -4511,7 +4506,8 @@
   {@const contextConversation = contextGroupId ? groupConversationKey(contextGroupId) : peerConversationKey(contextPeerId)}
   <button class="context-scrim" aria-label={$t('ctx.close')} onclick={closeContextMenu}></button>
   <div class="popup-menu contact-context-menu" style={`left:${contextX}px;top:${contextY}px`} role="menu">
-    <button role="menuitem" onclick={() => { contextGroupId ? selectGroup(contextGroupId) : selectContact(contextPeerId); closeContextMenu() }}>{$t('ctx.open')}</button>
+    <!-- dal menu ⋮ della chat già aperta, "Apri conversazione" non serve -->
+    {#if (contextGroupId ? contextGroupId !== selectedGroupId : contextPeerId !== selectedPeerId || !!selectedGroupId) || (isMobile && !mobileChatOpen)}<button role="menuitem" onclick={() => { contextGroupId ? selectGroup(contextGroupId) : selectContact(contextPeerId); closeContextMenu() }}>{$t('ctx.open')}</button>{/if}
     {#if contextPeerId}<button role="menuitem" onclick={() => manageContact(contextPeerId)}>{$t('ctx.rename')}</button>{/if}
     <div class="menu-separator" role="separator"></div>
     <small class="menu-label">{$t('ctx.notifications')}</small>
@@ -4524,6 +4520,7 @@
     {/if}
     {#if contextPeerId}
     <div class="menu-separator" role="separator"></div>
+    <button role="menuitem" onclick={() => { selectContact(contextPeerId); closeContextMenu(); void toggleContactBlocked() }}>{blockedPeers.includes(contextPeerId) ? $t('details.unblockContact') : $t('details.blockContact')}</button>
     <button role="menuitem" class="danger-item" onclick={() => { selectContact(contextPeerId); closeContextMenu(); void deleteContact() }}>{$t('ctx.deleteContact')}</button>
     {/if}
     {#if contextGroupId}
