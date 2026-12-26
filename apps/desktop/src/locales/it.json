@@ -721,5 +721,7 @@
   "confirm.send": "Invia",
   "search.messages": "Messaggi",
   "search.notLoaded": "Messaggio non trovato nella chat.",
-  "helper.group": "Gruppo"
+  "helper.group": "Gruppo",
+  "roster.typing": "sta scrivendo…",
+  "composer.saveEdit": "Salva modifica"
 }

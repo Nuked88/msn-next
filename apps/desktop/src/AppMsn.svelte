@@ -659,6 +659,12 @@
   $: relayAvailable = !activeGroup && Boolean(activeContact) && linkedDevices.some((device) => device.online)
   $: contactBlocked = !!activeContact && !activeGroup && blockedPeers.includes(activeContact.peerId)
   $: canSend = !contactBlocked && groupCanSend && (ready || relayAvailable)
+  // Stato mostrato per ogni contatto: un contatto bloccato appare sempre
+  // offline, anche se il suo nodo è raggiungibile.
+  $: peerStatus = Object.fromEntries(contacts.map((contact) => [
+    contact.peerId,
+    blockedPeers.includes(contact.peerId) || !contact.online ? 'offline' : contactStatuses[contact.peerId] || 'online',
+  ])) as Record<string, string>
   $: totalUnread = contacts.reduce((total, contact) => total + contact.unread, 0)
     + chatGroups.reduce((total, group) => total + group.unread, 0)
   $: void updateTaskbarBadge(totalUnread)
@@ -2354,7 +2360,7 @@
     if (!original) return { author: '', text: reply.excerpt }
     return {
       author: original.mine ? $t('msg.you') : senderName(original),
-      text: original.deleted ? $t('msg.deletedMessage') : original.body.slice(0, 140),
+      text: original.deleted ? $t('msg.deletedMessage') : markdownToPlain(original.body).slice(0, 140),
     }
   }
 
@@ -2369,6 +2375,26 @@
     searchTimer = setTimeout(() => {
       void invoke('node_search_messages', { query }).catch(() => {})
     }, 250)
+  }
+
+  /** Divide l'estratto in pezzi, segnando dove compare il testo cercato
+   *  (senza distinguere maiuscole e minuscole). */
+  function highlightParts(text: string, query: string) {
+    const needle = query.trim().toLocaleLowerCase()
+    if (!needle) return [{ text, match: false }]
+    const haystack = text.toLocaleLowerCase()
+    // toLocaleLowerCase può cambiare la lunghezza di qualche carattere raro:
+    // in quel caso niente evidenziazione piuttosto che pezzi sfasati.
+    if (haystack.length !== text.length) return [{ text, match: false }]
+    const parts: { text: string; match: boolean }[] = []
+    let from = 0
+    for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + needle.length)) {
+      if (at > from) parts.push({ text: text.slice(from, at), match: false })
+      parts.push({ text: text.slice(at, at + needle.length), match: true })
+      from = at + needle.length
+    }
+    if (from < text.length) parts.push({ text: text.slice(from), match: false })
+    return parts
   }
 
   function hitTitle(hit: SearchHit) {
@@ -2790,7 +2816,7 @@
   }
 
   async function sendNudge() {
-    if (!ready || !selectedPeerId || selectedGroupId) return
+    if (!ready || contactBlocked || !selectedPeerId || selectedGroupId) return
     try {
       await invoke('node_send_nudge', { peerId: selectedPeerId })
     } catch (error) {
@@ -3836,13 +3862,13 @@
               oncontextmenu={(event) => showContactMenu(event, contact)}
               onclick={() => selectContact(contact.peerId)}
             >
-              <span class:offline={!contact.online} class="avatar-shell contact-avatar" style={hue(contact.peerId)}>
+              <span class:offline={peerStatus[contact.peerId] === 'offline'} class="avatar-shell contact-avatar" style={hue(contact.peerId)}>
                 {#if contactAvatars[contact.peerId]}<img src={contactAvatars[contact.peerId]} alt="" />{:else}<span>{contact.name.slice(0, 1).toUpperCase()}</span>{/if}
-                <i class:online={contact.online} data-status={contact.online ? (contactStatuses[contact.peerId] || 'online') : 'offline'}></i>
+                <i class:online={peerStatus[contact.peerId] !== 'offline'} data-status={peerStatus[contact.peerId]}></i>
               </span>
               <span class="contact-copy">
                 <span class="row-top"><strong>{contact.name}{#if contactBots[contact.peerId]}<span class="bot-badge" title={$t('contact.botHint')}>{$t('contact.bot')}</span>{/if}</strong><time>{shortTime(item.lastMs)}</time></span>
-                <span class="row-bottom"><small>{item.preview}</small><span class="roster-indicators">{#if item.muted}<BellOff class="muted-conversation" size={13} />{/if}{#if item.unread}<b class="unread">{item.unread}</b>{/if}</span></span>
+                <span class="row-bottom">{#if typingPeers[contact.peerId] && !blockedPeers.includes(contact.peerId)}<small class="row-typing">{$t('roster.typing')}</small>{:else}<small>{item.preview}</small>{/if}<span class="roster-indicators">{#if blockedPeers.includes(contact.peerId)}<Ban class="blocked-conversation" size={13} aria-label={$t('conv.blocked')} />{/if}{#if item.muted}<BellOff class="muted-conversation" size={13} />{/if}{#if item.unread}<b class="unread">{item.unread}</b>{/if}</span></span>
               </span>
             </button>
           {/if}
@@ -3880,10 +3906,16 @@
         {#if messageHits.length}
           <h3 class="search-heading">{$t('search.messages')}</h3>
           {#each messageHits as hit (hit.conversation + hit.eventId)}
+            {@const hitGroup = hit.conversation.startsWith('group:') ? hit.conversation.slice('group:'.length) : ''}
             <button class="contact-row search-hit" onclick={() => openSearchHit(hit)}>
+              {#if hitGroup}
+                <span class="avatar-shell contact-avatar group-chat-avatar" style={hue(hitGroup)}><UsersRound size={18} /></span>
+              {:else}
+                <span class="avatar-shell contact-avatar" style={hue(hit.conversation)}>{#if contactAvatars[hit.conversation]}<img src={contactAvatars[hit.conversation]} alt="" />{:else}<span>{(contacts.find((item) => item.peerId === hit.conversation)?.name || '?').slice(0, 1).toUpperCase()}</span>{/if}</span>
+              {/if}
               <span class="contact-copy">
                 <span class="row-top"><strong>{hitTitle(hit)}</strong><time>{shortTime(hit.timestampMs)}</time></span>
-                <span class="row-bottom"><small>{hit.snippet}</small></span>
+                <span class="row-bottom"><small>{#each highlightParts(hit.snippet, searchQuery) as part}{#if part.match}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</small></span>
               </span>
             </button>
           {/each}
@@ -3935,11 +3967,11 @@
           {#each directoryContacts as contact (contact.peerId)}
             <div class="directory-row">
               <button class="contact-row" onclick={() => { selectContact(contact.peerId); view = listView = 'chats' }} oncontextmenu={(event) => showContactMenu(event, contact)}>
-                <span class:offline={!contact.online} class="avatar-shell contact-avatar" style={hue(contact.peerId)}>
+                <span class:offline={peerStatus[contact.peerId] === 'offline'} class="avatar-shell contact-avatar" style={hue(contact.peerId)}>
                   {#if contactAvatars[contact.peerId]}<img src={contactAvatars[contact.peerId]} alt="" />{:else}<span>{contact.name.slice(0, 1).toUpperCase()}</span>{/if}
-                  <i class:online={contact.online} data-status={contact.online ? (contactStatuses[contact.peerId] || 'online') : 'offline'}></i>
+                  <i class:online={peerStatus[contact.peerId] !== 'offline'} data-status={peerStatus[contact.peerId]}></i>
                 </span>
-                <span class="contact-copy"><strong>{contact.name}{#if contactBots[contact.peerId]}<span class="bot-badge" title={$t('contact.botHint')}>{$t('contact.bot')}</span>{/if}</strong><small class="presence" data-status={contact.online ? (contactStatuses[contact.peerId] || 'online') : 'offline'}>{contact.online ? $t(`status.${contactStatuses[contact.peerId] || 'online'}`) : $t('profile.offline')}</small></span>
+                <span class="contact-copy"><strong>{contact.name}{#if contactBots[contact.peerId]}<span class="bot-badge" title={$t('contact.botHint')}>{$t('contact.bot')}</span>{/if}</strong><small class="presence" data-status={peerStatus[contact.peerId]}>{blockedPeers.includes(contact.peerId) ? $t('conv.blocked') : contact.online ? $t(`status.${contactStatuses[contact.peerId] || 'online'}`) : $t('profile.offline')}</small></span>
               </button>
               <button class="row-more" aria-label={$t('conv.more')} title={$t('conv.more')} onclick={(event) => openMenuAt(event, contact)}><Ellipsis size={18} /></button>
             </div>
@@ -3990,7 +4022,7 @@
           <button class="conversation-person-open" disabled={!activeContact && !activeGroup} title={$t('conv.details')} onclick={openConversationDetails}>
           <div class="avatar-shell large" class:group-avatar={!!activeGroup} style={hue(activeGroup?.id || activeContact?.peerId)}>
             {#if activeGroup}<UsersRound size={20} />{:else if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase() || '?'}</span>{/if}
-            {#if activeContact}<i class:online={activeContact.online} data-status={activeContact?.online ? (contactStatuses[activeContact.peerId] || 'online') : 'offline'}></i>{/if}
+            {#if activeContact}<i class:online={peerStatus[activeContact.peerId] !== 'offline'} data-status={peerStatus[activeContact.peerId]}></i>{/if}
           </div>
           <span>
             <strong>{activeGroup?.name || activeContact?.name || 'msnnext'}</strong>
@@ -4041,7 +4073,7 @@
           {:else if messages.length === 0}
             <div class="conversation-empty">
               <div class="avatar-shell hero-avatar" class:group-avatar={!!activeGroup} style={hue(activeGroup?.id || activeContact?.peerId)}>
-                {#if activeGroup}<UsersRound size={30} />{:else}{#if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase()}</span>{/if}<i class:online={activeContact?.online} data-status={activeContact?.online ? (contactStatuses[activeContact.peerId] || 'online') : 'offline'}></i>{/if}
+                {#if activeGroup}<UsersRound size={30} />{:else}{#if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase()}</span>{/if}<i class:online={!!activeContact && peerStatus[activeContact.peerId] !== 'offline'} data-status={activeContact ? peerStatus[activeContact.peerId] : 'offline'}></i>{/if}
               </div>
               <h2>{activeGroup?.name || activeContact?.name}{#if activeContact && contactBots[activeContact.peerId]}<span class="bot-badge" title={$t('contact.botHint')}>{$t('contact.bot')}</span>{/if}</h2>
               <p>{activeGroup ? (ready ? $t('convEmpty.groupReady') : $t('convEmpty.groupWait')) : ready ? $t('convEmpty.ready') : $t('convEmpty.offline')}</p>
@@ -4127,7 +4159,7 @@
             <header><strong>{$t('details.title')}</strong><button aria-label={$t('details.close')} onclick={() => detailsOpen = false}><X size={17} /></button></header>
             <div class="detail-profile">
               <div class="avatar-shell profile-avatar" class:group-avatar={!!activeGroup} style={hue(activeGroup?.id || activeContact?.peerId || peerId)}>
-                {#if activeGroup}<UsersRound size={30} />{:else}{#if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase() || '?'}</span>{/if}<i class:online={activeContact?.online} data-status={activeContact?.online ? (contactStatuses[activeContact.peerId] || 'online') : 'offline'}></i>{/if}
+                {#if activeGroup}<UsersRound size={30} />{:else}{#if activeContact && contactAvatars[activeContact.peerId]}<img src={contactAvatars[activeContact.peerId]} alt="" />{:else}<span>{activeContact?.name.slice(0, 1).toUpperCase() || '?'}</span>{/if}<i class:online={!!activeContact && peerStatus[activeContact.peerId] !== 'offline'} data-status={activeContact ? peerStatus[activeContact.peerId] : 'offline'}></i>{/if}
               </div>
               {#if activeContact && editingContactName}
                 <form class="detail-name-edit" onsubmit={(event) => { event.preventDefault(); void renameContact().then(() => editingContactName = false) }}>
@@ -4151,13 +4183,13 @@
                   {#if activeContact}<button class="detail-name-pencil" aria-label={$t('details.rename')} title={$t('details.rename')} onclick={() => { contactName = activeContact?.name || ''; editingContactName = true }}><Pencil size={14} /></button>{/if}
                 </strong>
               {/if}
-              <small class="presence" data-status={activeContact?.online ? (contactStatuses[activeContact.peerId] || 'online') : activeGroup ? '' : 'offline'}>
-                {activeGroup ? $t('roster.participants', { count: activeGroup.members.length }) : activeContact?.online ? $t(`status.${contactStatuses[activeContact.peerId] || 'online'}`) : $t('profile.offline')}
+              <small class="presence" data-status={activeGroup ? '' : activeContact ? peerStatus[activeContact.peerId] : 'offline'}>
+                {activeGroup ? $t('roster.participants', { count: activeGroup.members.length }) : contactBlocked ? $t('conv.blocked') : activeContact?.online ? $t(`status.${contactStatuses[activeContact.peerId] || 'online'}`) : $t('profile.offline')}
               </small>
               {#if activeContact}
                 {@const muteKey = peerConversationKey(activeContact.peerId)}
                 <div class="detail-actions">
-                  <button disabled={!ready} onclick={sendNudge}><span><Zap size={18} /></span>{$t('composer.nudge')}</button>
+                  <button disabled={!ready || contactBlocked} onclick={sendNudge}><span><Zap size={18} /></span>{$t('composer.nudge')}</button>
                   {#if isConversationMuted(muteKey)}
                     <button class="on" onclick={() => unmuteConversation(muteKey)}><span><BellOff size={18} /></span>{$t('details.unmuteNotif')}</button>
                   {:else}
@@ -4386,14 +4418,14 @@
             <button class="transfer-cancel" aria-label={$t('composer.cancel')} title={$t('composer.cancel')} onclick={cancelFileTransfers}><X size={15} /></button>
           </div>
         {/if}
-        {#if activeContact && !activeGroup && typingPeers[activeContact.peerId]}
+        {#if activeContact && !activeGroup && !contactBlocked && typingPeers[activeContact.peerId]}
           <div class="typing-line" aria-live="polite"><span class="typing-dots"><i></i><i></i><i></i></span>{$t('chat.typing', { name: composerName(activeContact.name) })}</div>
         {/if}
         {#if replyTarget || editTarget}
           {@const target = editTarget || replyTarget}
           <div class="compose-context">
             {#if editTarget}<Pencil size={15} />{:else}<Reply size={15} />{/if}
-            <p><strong>{editTarget ? $t('composer.editing') : $t('composer.replyingTo', { name: target?.mine ? $t('msg.you') : target ? senderName(target) : '' })}</strong><span>{target?.body.slice(0, 140)}</span></p>
+            <p><strong>{editTarget ? $t('composer.editing') : $t('composer.replyingTo', { name: target?.mine ? $t('msg.you') : target ? senderName(target) : '' })}</strong><span>{markdownToPlain(target?.body || '').slice(0, 140)}</span></p>
             <button type="button" aria-label={$t('composer.cancel')} title={$t('composer.cancel')} onclick={cancelCompose}><X size={15} /></button>
           </div>
         {/if}
@@ -4436,12 +4468,12 @@
                 }
               }}
             ></textarea>
-            {#if !activeGroup}<button type="button" class="composer-tool nudge-tool" disabled={!ready} aria-label={$t('composer.nudge')} title={$t('composer.nudge')} onclick={sendNudge}><Zap size={19} /></button>{/if}
-            <button type="button" class="composer-tool" disabled={!canSend || fileSending} aria-label={$t('composer.sendFile')} title={$t('composer.sendFile')} onclick={chooseFile}><Paperclip size={19} /></button>
+            {#if !activeGroup}<button type="button" class="composer-tool nudge-tool" disabled={!ready || contactBlocked || !!editTarget} aria-label={$t('composer.nudge')} title={$t('composer.nudge')} onclick={sendNudge}><Zap size={19} /></button>{/if}
+            <button type="button" class="composer-tool" disabled={!canSend || fileSending || !!editTarget} aria-label={$t('composer.sendFile')} title={$t('composer.sendFile')} onclick={chooseFile}><Paperclip size={19} /></button>
           </div>
           <!-- mousedown/pointerdown senza fuoco: su mobile il campo resta attivo
                e la tastiera non si chiude a ogni messaggio inviato. -->
-          <button type="submit" class="send-button" onpointerdown={(event) => event.preventDefault()} onmousedown={(event) => event.preventDefault()} disabled={!canSend || !messageText.trim()} aria-label={$t('composer.send')} title={$t('composer.send')}><Send size={18} /></button>
+          <button type="submit" class="send-button" onpointerdown={(event) => event.preventDefault()} onmousedown={(event) => event.preventDefault()} disabled={!canSend || !messageText.trim()} aria-label={editTarget ? $t('composer.saveEdit') : $t('composer.send')} title={editTarget ? $t('composer.saveEdit') : $t('composer.send')}>{#if editTarget}<Check size={19} />{:else}<Send size={18} />{/if}</button>
         </form>
         <small class="composer-hint">{$t('composer.hint')}</small>
       </footer>
@@ -4660,7 +4692,7 @@
         {#each pickable as contact (contact.peerId)}
           <label>
             <input type="checkbox" checked={groupMemberIds.includes(contact.peerId)} onchange={() => toggleGroupMember(contact.peerId)} />
-            <span class="avatar-shell small" style={hue(contact.peerId)}>{#if contactAvatars[contact.peerId]}<img src={contactAvatars[contact.peerId]} alt="" />{:else}<span>{contact.name.slice(0, 1).toUpperCase()}</span>{/if}<i class:online={contact.online} data-status={contact.online ? (contactStatuses[contact.peerId] || 'online') : 'offline'}></i></span>
+            <span class="avatar-shell small" style={hue(contact.peerId)}>{#if contactAvatars[contact.peerId]}<img src={contactAvatars[contact.peerId]} alt="" />{:else}<span>{contact.name.slice(0, 1).toUpperCase()}</span>{/if}<i class:online={peerStatus[contact.peerId] !== 'offline'} data-status={peerStatus[contact.peerId]}></i></span>
             <span><strong>{contact.name}</strong><small>{contact.online ? $t('group.online') : $t('group.offlineQueued')}</small></span>
           </label>
         {:else}

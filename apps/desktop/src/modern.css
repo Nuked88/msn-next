@@ -2010,5 +2010,16 @@
   text-transform: uppercase;
   color: var(--muted);
 }
-.contact-row.search-hit { grid-template-columns: minmax(0, 1fr); padding-left: 16px; }
+/* stessa colonna avatar delle chat, ma più piccola: sono risultati, non chat */
+.contact-row.search-hit .contact-avatar { width: 38px; height: 38px; justify-self: center; font-size: 15px; }
+.contact-row.search-hit mark {
+  background: color-mix(in srgb, var(--blue) 18%, transparent);
+  color: inherit;
+  font-weight: 700;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+/* chi sta scrivendo e chi è bloccato, nella lista delle chat */
+.row-bottom small.row-typing { color: var(--blue); font-style: italic; }
+.blocked-conversation { color: var(--danger, #c0392b); }
 .contact-row.search-hit small { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
